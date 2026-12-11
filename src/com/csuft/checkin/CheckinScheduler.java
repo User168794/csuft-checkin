@@ -21,7 +21,13 @@ final class CheckinScheduler {
     private static final int RETRY_RC = 999;
     private static final int RECHECK_RC = 1000;
     private static final int HEARTBEAT_RC = 1001;
+    private static final int KEEPALIVE_RC = 1002;
+    private static final int EXCHANGE_RC = 1003;
+    private static final int EXCHANGE_RETRY_RC = 1004;
+    private static final int EXCHANGE_WATCHDOG_RC = 1005;
     static final long HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000L;
+    static final long KEEPALIVE_INTERVAL_MS = 60 * 60 * 1000L;
+    static final long EXCHANGE_INTERVAL_MS = 2 * 60 * 60 * 1000L;
 
     private CheckinScheduler() {
     }
@@ -58,10 +64,50 @@ final class CheckinScheduler {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
+    private static PendingIntent keepAlivePi(Context c) {
+        Intent i = new Intent(c, TriggerReceiver.class);
+        i.setAction(TriggerReceiver.ACTION_RUN);
+        i.putExtra("keepalive", true);
+        return PendingIntent.getBroadcast(c, KEEPALIVE_RC, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private static PendingIntent exchangePi(Context c) {
+        Intent i = new Intent(c, TriggerReceiver.class);
+        i.setAction(TriggerReceiver.ACTION_RUN);
+        i.putExtra("exchange", true);
+        return PendingIntent.getBroadcast(c, EXCHANGE_RC, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private static PendingIntent exchangeRetryPi(Context c) {
+        Intent i = new Intent(c, TriggerReceiver.class);
+        i.setAction(TriggerReceiver.ACTION_RUN);
+        i.putExtra("exchangeRetry", true);
+        return PendingIntent.getBroadcast(c, EXCHANGE_RETRY_RC, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private static PendingIntent exchangeWatchdogPi(Context c) {
+        Intent i = new Intent(c, TriggerReceiver.class);
+        i.setAction(TriggerReceiver.ACTION_RUN);
+        i.putExtra("exchangeRetry", true);
+        return PendingIntent.getBroadcast(c, EXCHANGE_WATCHDOG_RC, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
     static void scheduleAll(Context c) {
         AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
         if (am == null) {
             return;
+        }
+        // 登录会话保活/换票与自动打卡开关无关：只要还有已登录账号就维持
+        if (Store.hasLoggedIn(c)) {
+            armKeepAlive(c);
+            ensureExchange(c);
+        } else {
+            cancelKeepAlive(c);
+            cancelExchange(c);
         }
         if (!Store.auto(c)) {
             cancelAll(c);
@@ -128,6 +174,109 @@ final class CheckinScheduler {
             return;
         }
         am.cancel(heartbeatPi(c));
+    }
+
+    /** 每 60 分钟轻触一次 CAS 登录会话，避免闲置被回收（非精确闹钟，Doze 下可能延后） */
+    static void armKeepAlive(Context c) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) {
+            return;
+        }
+        try {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,
+                    System.currentTimeMillis() + KEEPALIVE_INTERVAL_MS, keepAlivePi(c));
+        } catch (Exception ignored) {
+        }
+    }
+
+    static void cancelKeepAlive(Context c) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) {
+            return;
+        }
+        am.cancel(keepAlivePi(c));
+    }
+
+    /** 排定一次换票；delayMs 后触发。登录后 1 分钟先跑一次，之后每 2 小时。 */
+    static void armExchange(Context c, long delayMs) {
+        long at = System.currentTimeMillis() + Math.max(60_000L, delayMs);
+        armExchangeAt(c, at, true);
+    }
+
+    /** 按上次成功换票时间补齐闹钟：到期就 1 分钟后跑，没到期就对到 +2 小时。 */
+    static void ensureExchange(Context c) {
+        if (!Store.hasLoggedIn(c)) {
+            cancelExchange(c);
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long next = Store.nextExchange(c);
+        long at = next > now ? next : now + 60_000L;
+        armExchangeAt(c, at, false);
+    }
+
+    private static void armExchangeAt(Context c, long at, boolean log) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) {
+            return;
+        }
+        try {
+            setExact(c, am, at, exchangePi(c));
+            Store.setNextExchange(c, at);
+            if (log) {
+                Store.addLog(c, "换票闹钟：已排定 " + Store.fmt(at, "MM-dd HH:mm"));
+            }
+        } catch (Exception e) {
+            Store.addLog(c, "换票闹钟：排定失败（" + e.getMessage() + "）");
+        }
+    }
+
+    /** 失败账号的补换闹钟：delayMs=0 表示立即接力，不影响统一 2 小时主节奏 */
+    static void armExchangeRetry(Context c, long delayMs) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) {
+            return;
+        }
+        long at = System.currentTimeMillis() + Math.max(0, delayMs);
+        try {
+            setExact(c, am, at, exchangeRetryPi(c));
+            if (delayMs > 0) {
+                Store.addLog(c, "换票补换：已排定 " + Store.fmt(at, "MM-dd HH:mm"));
+            }
+        } catch (Exception e) {
+            Store.addLog(c, "换票补换：排定失败（" + e.getMessage() + "）");
+        }
+    }
+
+    /** 看门狗：正常轮次结束会取消/替换它；只有广播被系统掐掉时才由它接力 */
+    static void armExchangeRetryWatchdog(Context c) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) {
+            return;
+        }
+        try {
+            setExact(c, am, System.currentTimeMillis() + 60_000L, exchangeWatchdogPi(c));
+        } catch (Exception ignored) {
+        }
+    }
+
+    static void cancelExchangeRetryWatchdog(Context c) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) {
+            return;
+        }
+        am.cancel(exchangeWatchdogPi(c));
+    }
+
+    static void cancelExchange(Context c) {
+        AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) {
+            return;
+        }
+        am.cancel(exchangePi(c));
+        am.cancel(exchangeRetryPi(c));
+        am.cancel(exchangeWatchdogPi(c));
+        Store.setNextExchange(c, 0);
     }
 
     static boolean inWindowNow() {

@@ -4,31 +4,115 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 
+import org.json.JSONArray;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+
 /**
- * 闹钟班次 / 开机完成 / 窗口后复核 / 后台心跳（v2.12 诊断）：
- * - 打卡班次：先确保令牌有效（refresh 无感续期）→ 查→提交→3 秒验证；失败进重试链（≤3）。
- * - 复核班次（22:35，可在设置中关闭）：只查询、不提交，永远记录并通知最终判词。
- * - 心跳（15 分钟一次）：活着证明 + 窗口内顺带幂等打卡（距上次执行≥90 秒才动手）。
- * - 全程写运行日志：班次/心跳/静默跳过/结果 → 被系统清理时日志戛然而止，可定位时间点。
+ * 闹钟班次 / 开机完成 / 窗口后复核 / 后台心跳 / 换票。
+ * 多账号：按列表顺序 1..N 执行；停用账号跳过；单个失败继续后面的账号，最后汇总。
  */
 public class TriggerReceiver extends BroadcastReceiver {
 
     public static final String ACTION_RUN = "com.csuft.checkin.ACTION_RUN";
-
-    private static final String NEED_LOGIN_MSG =
-            "登录已失效，请打开「平安打卡」重新登录（手机号+验证码）";
+    /** 单次后台广播的换票时间预算；到点立即用闹钟接力，避免被系统 60 秒上限掐断 */
+    private static final long EXCHANGE_ROUND_BUDGET_MS = 20_000L;
+    /** 补换在途标记：上一轮没结束时不再叠线程，由它在结束时排下一棒 */
+    private static final AtomicBoolean RETRY_RUNNING = new AtomicBoolean(false);
+    private static volatile long retryRunningSince = 0;
 
     @Override
     public void onReceive(final Context ctx, Intent it) {
+        Store.migrate(ctx);
         final boolean boot = Intent.ACTION_BOOT_COMPLETED.equals(it.getAction());
         final boolean recheck = it.getBooleanExtra("recheck", false);
         final boolean heartbeat = it.getBooleanExtra("heartbeat", false);
+        final boolean keepalive = it.getBooleanExtra("keepalive", false);
+        final boolean exchange = it.getBooleanExtra("exchange", false);
+        final boolean exchangeRetry = it.getBooleanExtra("exchangeRetry", false);
         final boolean retry = it.getBooleanExtra("retry", false);
+
+        if (exchange) {
+            Store.addLog(ctx, "换票闹钟：触发");
+            final PendingResult pr = goAsync();
+            final Context app = ctx.getApplicationContext();
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        // 先排下一轮再干活：本轮广播被系统掐掉也不会断掉整条换票链
+                        if (Store.accountCount(app) > 0) {
+                            CheckinScheduler.armExchange(app, CheckinScheduler.EXCHANGE_INTERVAL_MS);
+                        } else {
+                            CheckinScheduler.cancelExchange(app);
+                        }
+                        exchangeAll(app);
+                    } finally {
+                        pr.finish();
+                    }
+                }
+            }).start();
+            return;
+        }
+
+        if (exchangeRetry) {
+            final long now = System.currentTimeMillis();
+            if (RETRY_RUNNING.get() && now - retryRunningSince < 120_000L) {
+                Store.addLog(ctx, "换票补换：上一轮仍在执行，稍后继续");
+                CheckinScheduler.armExchangeRetryWatchdog(ctx);
+                return;
+            }
+            RETRY_RUNNING.set(true);
+            retryRunningSince = now;
+            final PendingResult pr = goAsync();
+            final Context app = ctx.getApplicationContext();
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Store.addLog(app, "换票补换：触发");
+                        exchangeRetryAll(app);
+                    } finally {
+                        RETRY_RUNNING.set(false);
+                        pr.finish();
+                    }
+                }
+            }).start();
+            return;
+        }
+
+        if (keepalive) {
+            CheckinScheduler.armKeepAlive(ctx);
+            final PendingResult pr = goAsync();
+            final Context app = ctx.getApplicationContext();
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        touchAll(app);
+                    } finally {
+                        pr.finish();
+                    }
+                }
+            }).start();
+            return;
+        }
 
         if (heartbeat) {
             Store.addLog(ctx, "心跳（后台存活）");
             CheckinScheduler.armHeartbeat(ctx);
-            if (Store.auto(ctx) && Store.isLoggedIn(ctx) && CheckinScheduler.inWindowNow()) {
+            if (Store.hasLoggedIn(ctx) && !CheckinScheduler.inWindowNow()) {
+                final Context app = ctx.getApplicationContext();
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        touchAll(app);
+                    }
+                }).start();
+            }
+            if (Store.auto(ctx) && Store.hasLoggedIn(ctx) && CheckinScheduler.inWindowNow()) {
                 if (System.currentTimeMillis() - Store.lastAttempt(ctx) >= 90000) {
                     runAsync(ctx, false);
                 } else {
@@ -50,8 +134,12 @@ public class TriggerReceiver extends BroadcastReceiver {
             Store.addLog(ctx, label + "：自动开关关闭，跳过");
             return;
         }
-        if (!Store.isLoggedIn(ctx)) {
-            Store.addLog(ctx, label + "：尚未登录，跳过");
+        if (!Store.hasAccounts(ctx)) {
+            Store.addLog(ctx, label + "：没有账号，跳过");
+            return;
+        }
+        if (!Store.hasLoggedIn(ctx)) {
+            Store.addLog(ctx, label + "：没有已登录账号，跳过");
             return;
         }
         if (recheck && !Store.recheck(ctx)) {
@@ -87,30 +175,308 @@ public class TriggerReceiver extends BroadcastReceiver {
         return String.format(java.util.Locale.US, "%02d:%02d", m / 60, m % 60);
     }
 
+    /** 所有已登录账号按顺序轻触 CAS 会话（保活），不换票。 */
+    private static void touchAll(Context ctx) {
+        synchronized (Store.ACCOUNT_LOCK) {
+            String prev = Store.activePhone(ctx);
+            JSONArray arr = Store.accounts(ctx);
+            for (int i = 0; i < arr.length(); i++) {
+                String phone = arr.optString(i);
+                if (!Store.enabled(ctx, phone) || !Store.isLoggedIn(ctx, phone)) {
+                    continue;
+                }
+                Store.setActive(ctx, phone);
+                if (!phone.equals(Store.activePhone(ctx))) {
+                    continue;
+                }
+                Auth.touchSession(ctx);
+            }
+            if (!prev.isEmpty()) {
+                Store.setActive(ctx, prev);
+            }
+        }
+    }
+
+    /** 固定 2 小时一轮：所有启用且已登录账号按顺序同时换票；失败账号立即接力重试。 */
+    private static void exchangeAll(Context ctx) {
+        JSONArray arr = Store.accounts(ctx);
+        if (arr.length() == 0) {
+            Store.addLog(ctx, "换票闹钟：没有账号，跳过");
+            CheckinScheduler.cancelExchange(ctx);
+            return;
+        }
+        int ok = 0;
+        int fail = 0;
+        int skip = 0;
+        boolean cutShort = false;
+        StringBuilder retryTags = new StringBuilder();
+        StringBuilder loginTags = new StringBuilder();
+        synchronized (Store.ACCOUNT_LOCK) {
+            long deadline = System.currentTimeMillis() + EXCHANGE_ROUND_BUDGET_MS;
+            CheckinScheduler.armExchangeRetryWatchdog(ctx);
+            String prev = Store.activePhone(ctx);
+            for (int i = 0; i < arr.length(); i++) {
+                if (System.currentTimeMillis() >= deadline) {
+                    cutShort = true;
+                    Store.addLog(ctx, "换票：本轮时间用尽，剩余账号立即进入下一轮");
+                    for (int j = i; j < arr.length(); j++) {
+                        String rest = arr.optString(j);
+                        Store.setActive(ctx, rest);
+                        if (!rest.equals(Store.activePhone(ctx))) {
+                            continue;
+                        }
+                        if (Store.enabled(ctx, rest) && Store.isLoggedIn(ctx)
+                                && !Store.tgc(ctx).isEmpty()) {
+                            Store.setExchangeFail(ctx, rest, true);
+                            appendTag(retryTags, String.valueOf(j + 1) + "号");
+                        }
+                    }
+                    break;
+                }
+                String phone = arr.optString(i);
+                String tag = String.valueOf(i + 1) + "号";
+                if (!Store.enabled(ctx, phone)) {
+                    Store.addLog(ctx, "换票闹钟：" + tag + " 已停用，跳过");
+                    skip++;
+                    continue;
+                }
+                Store.setActive(ctx, phone);
+                if (!phone.equals(Store.activePhone(ctx))) {
+                    Store.addLog(ctx, "换票闹钟：" + tag + " 账号已变更，跳过");
+                    continue;
+                }
+                if (!Store.isLoggedIn(ctx)) {
+                    Store.setExchangeFail(ctx, phone, false);
+                    Store.addLog(ctx, "换票闹钟：" + tag + " 未登录，跳过");
+                    skip++;
+                    continue;
+                }
+                if (Store.tgc(ctx).isEmpty()) {
+                    Store.setExchangeFail(ctx, phone, false);
+                    Store.addLog(ctx, "换票闹钟：" + tag + " 没有登录会话，需重新登录");
+                    fail++;
+                    appendTag(loginTags, tag);
+                    continue;
+                }
+                try {
+                    Auth.silentRenewFast(ctx, deadline);
+                    Store.setExchangeFail(ctx, phone, false);
+                    ok++;
+                    Store.addLog(ctx, "换票闹钟：" + tag + " 成功，有效期至 "
+                            + Store.fmt(Store.refreshExp(ctx) * 1000, "MM-dd HH:mm"));
+                } catch (Auth.NeedLogin e) {
+                    fail++;
+                    Store.setExchangeFail(ctx, phone, false);
+                    appendTag(loginTags, tag);
+                    Store.addLog(ctx, "换票闹钟：" + tag + " 需要重新登录（" + e.getMessage() + "）");
+                } catch (Exception e) {
+                    fail++;
+                    Store.setExchangeFail(ctx, phone, true);
+                    appendTag(retryTags, tag);
+                    Store.addLog(ctx, "换票闹钟：" + tag + " 失败（" + e.getMessage() + "）");
+                }
+            }
+            if (!prev.isEmpty()) {
+                Store.setActive(ctx, prev);
+            }
+        }
+        Store.addLog(ctx, "换票完成：成功 " + ok + "，失败 " + fail + "，跳过 " + skip
+                + (cutShort ? "（本轮已到时间上限）" : ""));
+        if (retryTags.length() > 0) {
+            Store.addLog(ctx, "换票补换：立即继续（直到成功）");
+            CheckinScheduler.armExchangeRetry(ctx, 0);
+        } else {
+            CheckinScheduler.cancelExchangeRetryWatchdog(ctx);
+        }
+        if (loginTags.length() > 0) {
+            Notify.done(ctx, loginTags + " 登录会话已失效，请重新登录（现有令牌到期前打卡不受影响）。");
+        }
+    }
+
+    /** 只补换失败的账号，成功账号不重复换；不等待，轮转起点避免慢账号饿死后面的账号。 */
+    private static void exchangeRetryAll(Context ctx) {
+        StringBuilder failedTags = new StringBuilder();
+        StringBuilder loginTags = new StringBuilder();
+        int ok = 0;
+        int fail = 0;
+        boolean cutShort = false;
+        synchronized (Store.ACCOUNT_LOCK) {
+            long deadline = System.currentTimeMillis() + EXCHANGE_ROUND_BUDGET_MS;
+            String prev = Store.activePhone(ctx);
+            JSONArray arr = Store.accounts(ctx);
+            List<String> targets = new ArrayList<>();
+            List<String> tags = new ArrayList<>();
+            for (int i = 0; i < arr.length(); i++) {
+                String phone = arr.optString(i);
+                if (Store.exchangeFail(ctx, phone)) {
+                    targets.add(phone);
+                    tags.add(String.valueOf(i + 1) + "号");
+                }
+            }
+            if (targets.isEmpty()) {
+                Store.setRetryCursor(ctx, 0);
+                Store.addLog(ctx, "换票补换：没有待补换的账号，跳过");
+                CheckinScheduler.cancelExchangeRetryWatchdog(ctx);
+                if (!prev.isEmpty()) {
+                    Store.setActive(ctx, prev);
+                }
+                return;
+            }
+            CheckinScheduler.armExchangeRetryWatchdog(ctx);
+            int start = Store.retryCursor(ctx) % targets.size();
+            if (start < 0) {
+                start = 0;
+            }
+            for (int k = 0; k < targets.size(); k++) {
+                if (System.currentTimeMillis() >= deadline) {
+                    cutShort = true;
+                    break;
+                }
+                int idx = (start + k) % targets.size();
+                String phone = targets.get(idx);
+                String tag = tags.get(idx);
+                // 先把下轮起点挪到下一个账号：本轮慢账号吃满预算也不会饿死后面的账号
+                Store.setRetryCursor(ctx, (idx + 1) % targets.size());
+                if (!Store.enabled(ctx, phone)) {
+                    Store.setExchangeFail(ctx, phone, false);
+                    Store.addLog(ctx, "换票补换：" + tag + " 已停用，取消补换");
+                    continue;
+                }
+                Store.setActive(ctx, phone);
+                if (!phone.equals(Store.activePhone(ctx))) {
+                    Store.addLog(ctx, "换票补换：" + tag + " 账号已变更，跳过");
+                    continue;
+                }
+                if (!Store.isLoggedIn(ctx) || Store.tgc(ctx).isEmpty()) {
+                    Store.setExchangeFail(ctx, phone, false);
+                    appendTag(loginTags, tag);
+                    fail++;
+                    Store.addLog(ctx, "换票补换：" + tag + " 需要重新登录，取消补换");
+                    continue;
+                }
+                try {
+                    Auth.silentRenewFast(ctx, deadline);
+                    Store.setExchangeFail(ctx, phone, false);
+                    ok++;
+                    Store.addLog(ctx, "换票补换：" + tag + " 成功，有效期至 "
+                            + Store.fmt(Store.refreshExp(ctx) * 1000, "MM-dd HH:mm"));
+                } catch (Auth.NeedLogin e) {
+                    Store.setExchangeFail(ctx, phone, false);
+                    appendTag(loginTags, tag);
+                    fail++;
+                    Store.addLog(ctx, "换票补换：" + tag + " 需要重新登录（" + e.getMessage() + "）");
+                } catch (Exception e) {
+                    fail++;
+                    appendTag(failedTags, tag);
+                    Store.addLog(ctx, "换票补换：" + tag + " 仍失败（" + e.getMessage() + "）");
+                }
+            }
+            if (!prev.isEmpty()) {
+                Store.setActive(ctx, prev);
+            }
+        }
+        if (ok == 0 && fail == 0 && !cutShort) {
+            Store.addLog(ctx, "换票补换：没有待补换的账号，跳过");
+            CheckinScheduler.cancelExchangeRetryWatchdog(ctx);
+            return;
+        }
+        Store.addLog(ctx, "换票补换完成：成功 " + ok + "，失败 " + fail
+                + (cutShort ? "（本轮已到时间上限）" : ""));
+        if (failedTags.length() > 0 || cutShort) {
+            Store.addLog(ctx, "换票补换：仍未成功，立即继续");
+            CheckinScheduler.armExchangeRetry(ctx, 0);
+        } else {
+            CheckinScheduler.cancelExchangeRetryWatchdog(ctx);
+        }
+        // 连续失败超过 10 分钟：只提醒一次，不停止重试
+        StringBuilder slowTags = new StringBuilder();
+        long now = System.currentTimeMillis();
+        JSONArray all = Store.accounts(ctx);
+        for (int i = 0; i < all.length(); i++) {
+            String phone = all.optString(i);
+            if (!Store.exchangeFail(ctx, phone)) {
+                continue;
+            }
+            long since = Store.exchangeFailSince(ctx, phone);
+            if (since > 0 && now - since >= 10 * 60 * 1000L
+                    && !Store.exchangeFailNotified(ctx, phone)) {
+                Store.setExchangeFailNotified(ctx, phone, true);
+                appendTag(slowTags, String.valueOf(i + 1) + "号");
+            }
+        }
+        if (slowTags.length() > 0) {
+            Notify.done(ctx, slowTags + " 已连续换票失败超过 10 分钟，仍在自动重试；"
+                    + "如持续失败请重新登录或检查网络。");
+        }
+        if (loginTags.length() > 0) {
+            Notify.done(ctx, loginTags + " 登录会话已失效，请重新登录（现有令牌到期前打卡不受影响）。");
+        }
+    }
+
+    private static void appendTag(StringBuilder sb, String tag) {
+        if (sb.length() > 0) {
+            sb.append("、");
+        }
+        sb.append(tag);
+    }
+
     private void doCheckin(Context ctx) {
         Store.setLastAttempt(ctx, System.currentTimeMillis());
         Store.addLog(ctx, "自动打卡：执行中…");
-        CheckinCore.Res res;
-        try {
-            String token = Auth.getValidToken(ctx);
-            res = CheckinCore.runOnce(token, false, null);
-        } catch (Auth.NeedLogin e) {
-            Store.setLast(ctx, false, NEED_LOGIN_MSG);
-            Store.addRecord(ctx, false, NEED_LOGIN_MSG);
-            Store.addLog(ctx, "自动打卡：登录失效");
-            Notify.done(ctx, NEED_LOGIN_MSG);
-            return;
-        } catch (Exception e) {
-            res = new CheckinCore.Res(false, "执行异常：" + e.getMessage());
+        JSONArray arr = Store.accounts(ctx);
+        StringBuilder sb = new StringBuilder();
+        boolean anyFail = false;
+        boolean loginIssue = false;
+        int enabledCount = 0;
+        synchronized (Store.ACCOUNT_LOCK) {
+            String prev = Store.activePhone(ctx);
+            for (int i = 0; i < arr.length(); i++) {
+                String phone = arr.optString(i);
+                String tag = String.valueOf(i + 1) + "号";
+                if (!Store.enabled(ctx, phone)) {
+                    append(sb, tag + " 已停用");
+                    continue;
+                }
+                Store.setActive(ctx, phone);
+                if (!phone.equals(Store.activePhone(ctx))) {
+                    append(sb, tag + " 账号已变更");
+                    continue;
+                }
+                enabledCount++;
+                if (!Store.isLoggedIn(ctx)) {
+                    append(sb, tag + " 未登录");
+                    loginIssue = true;
+                    continue;
+                }
+                try {
+                    String token = Auth.getValidToken(ctx);
+                    CheckinCore.Res res = CheckinCore.runOnce(token, false, null);
+                    append(sb, tag + " " + res.msg);
+                    if (!res.ok) {
+                        anyFail = true;
+                    }
+                } catch (Auth.NeedLogin e) {
+                    append(sb, tag + " 登录失效");
+                    loginIssue = true;
+                } catch (Exception e) {
+                    append(sb, tag + " 执行异常：" + e.getMessage());
+                    anyFail = true;
+                }
+            }
+            if (!prev.isEmpty()) {
+                Store.setActive(ctx, prev);
+            }
         }
-        boolean notable = !res.ok || res.attempts > 0;
-        if (notable) {
-            Store.setLast(ctx, res.ok, res.msg);
-            Store.addRecord(ctx, res.ok, res.msg);
-            Notify.done(ctx, res.msg);
+        if (enabledCount == 0) {
+            append(sb, "没有启用的账号");
         }
-        Store.addLog(ctx, "自动打卡：" + res.msg);
-        if (!res.ok && CheckinScheduler.inWindowNow()) {
+        String msg = sb.toString();
+        boolean ok = enabledCount > 0 && !anyFail && !loginIssue;
+        Store.setLast(ctx, ok, msg);
+        Store.addRecord(ctx, ok, msg);
+        Store.addLog(ctx, "自动打卡：" + msg);
+        Notify.done(ctx, msg);
+        if (anyFail && CheckinScheduler.inWindowNow()) {
             int n = Store.incRetry(ctx);
             if (n <= 3) {
                 CheckinScheduler.retrySoon(ctx, 25);
@@ -118,33 +484,73 @@ public class TriggerReceiver extends BroadcastReceiver {
         }
     }
 
-    /** 22:35 窗口结束后复核：只查询，永远记录并通知最终判词 */
+    /** 22:35 窗口结束后复核：所有启用账号按顺序只查询，汇总通知。 */
     private void doRecheck(Context ctx) {
-        CheckinCore.Res r;
-        try {
-            String token = Auth.getValidToken(ctx);
-            r = CheckinCore.queryStatus(token);
-        } catch (Auth.NeedLogin e) {
-            Store.setLast(ctx, false, NEED_LOGIN_MSG);
-            Store.addRecord(ctx, false, NEED_LOGIN_MSG);
-            Store.addLog(ctx, "复核：登录失效");
-            Notify.done(ctx, NEED_LOGIN_MSG);
-            return;
-        } catch (Exception e) {
-            r = new CheckinCore.Res(false, "查询失败：" + e.getMessage());
+        JSONArray arr = Store.accounts(ctx);
+        StringBuilder sb = new StringBuilder();
+        boolean allOk = true;
+        int enabledCount = 0;
+        synchronized (Store.ACCOUNT_LOCK) {
+            String prev = Store.activePhone(ctx);
+            for (int i = 0; i < arr.length(); i++) {
+                String phone = arr.optString(i);
+                String tag = String.valueOf(i + 1) + "号";
+                if (!Store.enabled(ctx, phone)) {
+                    append(sb, tag + " 已停用");
+                    continue;
+                }
+                Store.setActive(ctx, phone);
+                if (!phone.equals(Store.activePhone(ctx))) {
+                    append(sb, tag + " 账号已变更");
+                    allOk = false;
+                    continue;
+                }
+                enabledCount++;
+                if (!Store.isLoggedIn(ctx)) {
+                    append(sb, tag + " 未登录");
+                    allOk = false;
+                    continue;
+                }
+                try {
+                    CheckinCore.Res r = CheckinCore.queryStatus(Auth.getValidToken(ctx));
+                    if (r.ok) {
+                        append(sb, tag + " 已打卡"
+                                + (r.signTime.isEmpty() ? "" : "（" + r.signTime + "）"));
+                    } else if (r.msg.startsWith("查询失败")) {
+                        append(sb, tag + " 查询失败："
+                                + r.msg.substring("查询失败：".length()));
+                        allOk = false;
+                    } else {
+                        append(sb, tag + " 未打卡");
+                        allOk = false;
+                    }
+                } catch (Auth.NeedLogin e) {
+                    append(sb, tag + " 登录失效");
+                    allOk = false;
+                } catch (Exception e) {
+                    append(sb, tag + " 查询异常：" + e.getMessage());
+                    allOk = false;
+                }
+            }
+            if (!prev.isEmpty()) {
+                Store.setActive(ctx, prev);
+            }
         }
-        boolean queryError = !r.ok && r.msg.startsWith("查询失败");
-        String msg;
-        if (r.ok) {
-            msg = "复核通过：今日已打卡" + (r.signTime.isEmpty() ? "" : "（" + r.signTime + "）");
-        } else if (queryError) {
-            msg = "复核失败：" + r.msg.substring("查询失败：".length());
-        } else {
-            msg = "复核：今日未打卡（窗口 21:00–22:30 已结束）";
+        if (enabledCount == 0) {
+            append(sb, "没有启用的账号");
+            allOk = false;
         }
-        Store.setLast(ctx, r.ok, msg);
-        Store.addRecord(ctx, r.ok, msg);
+        String msg = sb.toString();
+        Store.setLast(ctx, allOk, msg);
+        Store.addRecord(ctx, allOk, msg);
         Store.addLog(ctx, "复核：" + msg);
         Notify.done(ctx, msg);
+    }
+
+    private static void append(StringBuilder sb, String text) {
+        if (sb.length() > 0) {
+            sb.append("；");
+        }
+        sb.append(text);
     }
 }

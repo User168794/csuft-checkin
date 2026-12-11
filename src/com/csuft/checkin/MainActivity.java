@@ -14,6 +14,7 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -25,19 +26,30 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Locale;
 
-/** 主界面：状态卡 + 立即打卡 + 自动开关 + 令牌更新 + 记录 + 运行日志（v2.12 诊断） */
+/** 多账号主界面：账号列表、按顺序打卡/复核、2 小时统一换票。 */
 public class MainActivity extends Activity {
+
+    private static final int REQ_EXPORT = 2001;
+    private static final int REQ_IMPORT = 2002;
+    private static final int MAX_ACCOUNTS = 20;
 
     private TextView tvStatus, tvStatusSub, tvAutoTag, tvAuth, tvRecords, tvNext, tvLogPreview;
     private Button btnCheckin, btnRefresh, btnAuth, btnLog;
     private Switch swAuto, swRecheck;
     private boolean firstStart = true;
+    private String pendingBackupPassword = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Store.migrate(this);
         setContentView(R.layout.activity_main);
 
         tvStatus = (TextView) findViewById(R.id.tvStatus);
@@ -57,10 +69,9 @@ public class MainActivity extends Activity {
         btnAuth.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                showLoginDialog();
+                showAccountManager();
             }
         });
-
         btnCheckin.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -128,6 +139,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        Store.migrate(this);
         CheckinScheduler.scheduleAll(this);
         refreshUi();
         queryStatusAsync();
@@ -149,64 +161,108 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------- 手动打卡 ----------
+    // ---------- 手动打卡：按列表顺序 1..N ----------
     private void runManual() {
-        if (!Store.isLoggedIn(this)) {
-            Toast.makeText(this, "请先完成手机号登录", Toast.LENGTH_LONG).show();
-            showLoginDialog();
+        if (!Store.hasAccounts(this)) {
+            Toast.makeText(this, "还没有账号，先添加一个", Toast.LENGTH_LONG).show();
+            showLoginDialog(null, null);
+            return;
+        }
+        if (!Store.hasLoggedIn(this)) {
+            Toast.makeText(this, "还没有已登录账号，请先登录", Toast.LENGTH_LONG).show();
+            showAccountManager();
             return;
         }
         btnCheckin.setEnabled(false);
         tvStatus.setText("打卡中…");
-        tvStatusSub.setText("正在执行：查询 → 提交 → 验证");
+        tvStatusSub.setText("按账号 1、2、3… 顺序执行");
         new Thread(new Runnable() {
             @Override
             public void run() {
-                CheckinCore.Res res;
-                boolean needLogin = false;
-                try {
-                    String token = Auth.getValidToken(MainActivity.this);
-                    res = CheckinCore.runOnce(token, true, new CheckinCore.Log() {
-                        @Override
-                        public void line(final String action, final String result) {
-                            runOnUiThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    tvStatusSub.setText(action + "：" + result);
-                                }
-                            });
+                JSONArray arr = Store.accounts(MainActivity.this);
+                StringBuilder sb = new StringBuilder();
+                boolean anyFail = false;
+                boolean loginIssue = false;
+                int enabled = 0;
+                synchronized (Store.ACCOUNT_LOCK) {
+                    String prev = Store.activePhone(MainActivity.this);
+                    for (int i = 0; i < arr.length(); i++) {
+                        final String phone = arr.optString(i);
+                        final String tag = String.valueOf(i + 1) + "号";
+                        if (!Store.enabled(MainActivity.this, phone)) {
+                            append(sb, tag + " 已停用");
+                            continue;
                         }
-                    });
-                } catch (Auth.NeedLogin e) {
-                    res = new CheckinCore.Res(false, "登录已失效，请重新登录（手机号+验证码）");
-                    needLogin = true;
-                } catch (Exception e) {
-                    res = new CheckinCore.Res(false, "执行异常：" + e.getMessage());
+                        Store.setActive(MainActivity.this, phone);
+                        if (!phone.equals(Store.activePhone(MainActivity.this))) {
+                            append(sb, tag + " 账号已变更");
+                            continue;
+                        }
+                        enabled++;
+                        if (!Store.isLoggedIn(MainActivity.this)) {
+                            append(sb, tag + " 未登录");
+                            loginIssue = true;
+                            continue;
+                        }
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                tvStatusSub.setText(tag + " 打卡中…");
+                            }
+                        });
+                        try {
+                            String token = Auth.getValidToken(MainActivity.this);
+                            CheckinCore.Res res = CheckinCore.runOnce(token, true,
+                                    new CheckinCore.Log() {
+                                        @Override
+                                        public void line(final String action, final String result) {
+                                            runOnUiThread(new Runnable() {
+                                                @Override
+                                                public void run() {
+                                                    tvStatusSub.setText(tag + " " + action + "：" + result);
+                                                }
+                                            });
+                                        }
+                                    });
+                            append(sb, tag + " " + res.msg);
+                            if (!res.ok) {
+                                anyFail = true;
+                            }
+                        } catch (Auth.NeedLogin e) {
+                            append(sb, tag + " 登录失效");
+                            loginIssue = true;
+                        } catch (Exception e) {
+                            append(sb, tag + " 执行异常：" + e.getMessage());
+                            anyFail = true;
+                        }
+                    }
+                    if (!prev.isEmpty()) {
+                        Store.setActive(MainActivity.this, prev);
+                    }
                 }
-                final CheckinCore.Res r = res;
-                final boolean nl = needLogin;
-                Store.setLast(MainActivity.this, r.ok, r.msg);
-                Store.addRecord(MainActivity.this, r.ok, r.msg);
-                Store.addLog(MainActivity.this, "手动打卡：" + r.msg);
+                if (enabled == 0) {
+                    append(sb, "没有启用的账号");
+                }
+                final String msg = sb.toString();
+                final boolean ok = enabled > 0 && !anyFail && !loginIssue;
+                final boolean fLoginIssue = loginIssue;
+                Store.setLast(MainActivity.this, ok, msg);
+                Store.addRecord(MainActivity.this, ok, msg);
+                Store.addLog(MainActivity.this, "手动打卡：" + msg);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         btnCheckin.setEnabled(true);
-                        if (r.ok) {
-                            tvStatus.setText(r.msg);
-                            tvStatus.setTextColor(getResources().getColor(R.color.ok));
-                            tvStatusSub.setText(r.dist > 0
-                                    ? String.format(Locale.US, "距宿舍 %.1f 米", r.dist)
-                                    : "");
-                        } else {
-                            tvStatus.setText("打卡未成功");
-                            tvStatus.setTextColor(getResources().getColor(R.color.danger));
-                            tvStatusSub.setText(r.msg);
-                        }
+                        tvStatus.setText(ok ? "全部完成" : "部分未完成");
+                        tvStatus.setTextColor(getResources().getColor(
+                                ok ? R.color.ok : R.color.danger));
+                        tvStatusSub.setText(msg);
                         refreshUi();
-                        Toast.makeText(MainActivity.this, r.msg, Toast.LENGTH_LONG).show();
-                        if (nl) {
-                            showLoginDialog();
+                        Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                        if (fLoginIssue) {
+                            Toast.makeText(MainActivity.this,
+                                    "有账号登录失效，请到「管理账号」重新登录",
+                                    Toast.LENGTH_LONG).show();
                         }
                     }
                 });
@@ -214,12 +270,18 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    // ---------- 状态刷新 ----------
+    // ---------- 状态查询：按列表顺序 1..N ----------
     private void queryStatusAsync() {
-        if (!Store.isLoggedIn(this)) {
-            tvStatus.setText("未登录");
+        if (!Store.hasAccounts(this)) {
+            tvStatus.setText("还没有账号");
             tvStatus.setTextColor(getResources().getColor(R.color.accent));
-            tvStatusSub.setText("点「手机号登录」完成一次登录即可（之后自动续期）");
+            tvStatusSub.setText("点「管理账号」添加账号，登录一次即可");
+            return;
+        }
+        if (!Store.hasLoggedIn(this)) {
+            tvStatus.setText("账号未登录");
+            tvStatus.setTextColor(getResources().getColor(R.color.accent));
+            tvStatusSub.setText("打开「管理账号」完成登录");
             return;
         }
         if (btnRefresh != null) {
@@ -228,30 +290,85 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                CheckinCore.Res r;
-                try {
-                    r = CheckinCore.queryStatus(Auth.getValidToken(MainActivity.this));
-                } catch (Exception e) {
-                    r = new CheckinCore.Res(false, "查询失败：" + e.getMessage());
+                JSONArray arr = Store.accounts(MainActivity.this);
+                StringBuilder sb = new StringBuilder();
+                boolean anyIssue = false;
+                boolean anyUnsigned = false;
+                int enabled = 0;
+                synchronized (Store.ACCOUNT_LOCK) {
+                    String prev = Store.activePhone(MainActivity.this);
+                    for (int i = 0; i < arr.length(); i++) {
+                        String phone = arr.optString(i);
+                        String tag = String.valueOf(i + 1) + "号";
+                        if (!Store.enabled(MainActivity.this, phone)) {
+                            append(sb, tag + " 已停用");
+                            continue;
+                        }
+                        Store.setActive(MainActivity.this, phone);
+                        if (!phone.equals(Store.activePhone(MainActivity.this))) {
+                            append(sb, tag + " 账号已变更");
+                            anyIssue = true;
+                            continue;
+                        }
+                        enabled++;
+                        if (!Store.isLoggedIn(MainActivity.this)) {
+                            append(sb, tag + " 未登录");
+                            anyIssue = true;
+                            continue;
+                        }
+                        try {
+                            CheckinCore.Res r = CheckinCore.queryStatus(
+                                    Auth.getValidToken(MainActivity.this));
+                            if (r.ok) {
+                                append(sb, tag + " 已打卡"
+                                        + (r.signTime.isEmpty() ? "" : "（" + r.signTime + "）"));
+                            } else if (r.msg.startsWith("查询失败")) {
+                                append(sb, tag + " 查询失败："
+                                        + r.msg.substring("查询失败：".length()));
+                                anyIssue = true;
+                            } else {
+                                append(sb, tag + " 未打卡");
+                                anyUnsigned = true;
+                            }
+                        } catch (Auth.NeedLogin e) {
+                            append(sb, tag + " 登录失效");
+                            anyIssue = true;
+                        } catch (Exception e) {
+                            append(sb, tag + " 查询异常：" + e.getMessage());
+                            anyIssue = true;
+                        }
+                    }
+                    if (!prev.isEmpty()) {
+                        Store.setActive(MainActivity.this, prev);
+                    }
                 }
-                final CheckinCore.Res rr = r;
+                if (enabled == 0) {
+                    append(sb, "没有启用的账号");
+                }
+                final String msg = sb.toString();
+                final boolean issue = anyIssue;
+                final boolean unsigned = anyUnsigned;
+                final boolean none = enabled == 0;
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         if (btnRefresh != null) {
                             btnRefresh.setEnabled(true);
                         }
-                        if (rr.ok) {
-                            tvStatus.setText(rr.msg);
-                            tvStatus.setTextColor(getResources().getColor(R.color.ok));
-                            tvStatusSub.setText("每天只允许打卡一次，已打卡自动跳过");
-                        } else if (rr.msg.startsWith("查询失败")) {
-                            tvStatusSub.setText(rr.msg);
+                        if (none) {
+                            tvStatus.setText("没有启用的账号");
+                            tvStatus.setTextColor(getResources().getColor(R.color.muted));
+                        } else if (issue) {
+                            tvStatus.setText("部分账号需处理");
+                            tvStatus.setTextColor(getResources().getColor(R.color.danger));
+                        } else if (unsigned) {
+                            tvStatus.setText("部分未打卡");
+                            tvStatus.setTextColor(getResources().getColor(R.color.accent));
                         } else {
-                            tvStatus.setText(rr.msg);
-                            tvStatus.setTextColor(getResources().getColor(R.color.line));
-                            tvStatusSub.setText("自动班次：21:05 / 21:35 / 22:05 / 22:25");
+                            tvStatus.setText("全部已打卡");
+                            tvStatus.setTextColor(getResources().getColor(R.color.ok));
                         }
+                        tvStatusSub.setText(msg + "\n自动班次：21:05 / 21:35 / 22:05 / 22:25");
                     }
                 });
             }
@@ -267,14 +384,50 @@ public class MainActivity extends Activity {
         if (swRecheck.isChecked() != Store.recheck(this)) {
             swRecheck.setChecked(Store.recheck(this));
         }
-        if (Store.isLoggedIn(this)) {
-            tvAuth.setText("已登录：" + maskPhone(Store.phone(this)) + " · 自动续期");
+
+        int total = Store.accountCount(this);
+        if (total == 0) {
+            tvAuth.setText("还没有打卡账号\n点右侧「管理账号」添加");
             tvAuth.setTextColor(getResources().getColor(R.color.muted));
-            btnAuth.setText("重新登录");
+            btnAuth.setText("管理账号");
         } else {
-            tvAuth.setText("未登录（点右侧登录）");
-            tvAuth.setTextColor(getResources().getColor(R.color.accent));
-            btnAuth.setText("手机号登录");
+            int logged = 0;
+            int enabled = 0;
+            long latest = 0;
+            StringBuilder pending = new StringBuilder();
+            JSONArray arr = Store.accounts(this);
+            for (int i = 0; i < arr.length(); i++) {
+                String phone = arr.optString(i);
+                if (Store.isLoggedIn(this, phone)) {
+                    logged++;
+                }
+                if (Store.enabled(this, phone)) {
+                    enabled++;
+                }
+                latest = Math.max(latest, Store.lastRenewOk(this, phone));
+                if (Store.exchangeFail(this, phone)) {
+                    if (pending.length() > 0) {
+                        pending.append("、");
+                    }
+                    pending.append(i + 1).append("号");
+                }
+            }
+            long next = Store.nextExchange(this);
+            String lastText = latest > 0 ? Store.fmt(latest, "MM-dd HH:mm") : "未执行";
+            String nextText;
+            if (next <= 0) {
+                nextText = "待排定";
+            } else if (next < System.currentTimeMillis()) {
+                nextText = "待重排";
+            } else {
+                nextText = Store.fmt(next, "MM-dd HH:mm");
+            }
+            tvAuth.setText("账号 " + total + " 个 · 已登录 " + logged + " · 启用 " + enabled
+                    + "\n上次换票 " + lastText + "\n下次换票 " + nextText
+                    + (pending.length() > 0 ? "\n换票待补换：" + pending : ""));
+            tvAuth.setTextColor(getResources().getColor(
+                    logged > 0 ? R.color.muted : R.color.accent));
+            btnAuth.setText("管理账号");
         }
 
         long nx = Store.nextSlot(this);
@@ -291,7 +444,8 @@ public class MainActivity extends Activity {
             if (lb.length() > 0) {
                 lb.append("\n");
             }
-            lb.append(Store.fmt(lo.optLong("ts"), "MM-dd HH:mm:ss")).append("  ").append(lo.optString("t"));
+            lb.append(Store.fmt(lo.optLong("ts"), "MM-dd HH:mm:ss")).append("  ")
+                    .append(lo.optString("t"));
         }
         tvLogPreview.setText(lb.length() == 0 ? getString(R.string.log_empty) : lb.toString());
 
@@ -310,42 +464,255 @@ public class MainActivity extends Activity {
                 sb.append("\n");
             }
             sb.append(Store.fmt(o.optLong("ts"), "MM-dd HH:mm")).append("  ")
-              .append(o.optBoolean("ok") ? "✅ " : "⚠️ ")
-              .append(o.optString("msg"));
+                    .append(o.optBoolean("ok") ? "✅ " : "⚠️ ")
+                    .append(o.optString("msg"));
         }
         tvRecords.setText(sb.toString());
     }
 
-    // ---------- 运行日志 ----------
-    private void showLogDialog() {
-        JSONArray arr = Store.logs(this);
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject o = arr.optJSONObject(i);
-            if (o == null) {
-                continue;
-            }
-            sb.append(Store.fmt(o.optLong("ts"), "MM-dd HH:mm:ss")).append("  ")
-              .append(o.optString("t")).append("\n");
-        }
-        if (sb.length() == 0) {
-            sb.append(getString(R.string.log_empty));
-        }
+    // ---------- 账号管理 ----------
+    private void showAccountManager() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(8), dp(16), 0);
+
+        TextView hint = new TextView(this);
+        hint.setTextSize(12);
+        hint.setTextColor(getResources().getColor(R.color.muted));
+        hint.setText("按列表顺序 1、2、3… 打卡和复核；点击账号可编辑。");
+        root.addView(hint);
+
         ScrollView sv = new ScrollView(this);
-        TextView tv = new TextView(this);
-        tv.setTextSize(12);
-        tv.setText(sb.toString());
-        tv.setPadding(30, 20, 30, 20);
-        sv.addView(tv);
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.log_label)
-                .setView(sv)
-                .setPositiveButton("关闭", null)
-                .show();
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(380));
+        sv.setLayoutParams(svLp);
+        final LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(list);
+        root.addView(sv);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setPadding(0, dp(8), 0, 0);
+        Button add = smallButton("添加账号");
+        Button imp = smallButton("导入备份");
+        Button exp = smallButton("导出备份");
+        actions.addView(add, weightParams());
+        actions.addView(imp, weightParams());
+        actions.addView(exp, weightParams());
+        root.addView(actions);
+
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("打卡账号（按顺序执行）")
+                .setView(root)
+                .setNegativeButton("关闭", null)
+                .create();
+
+        final Runnable[] rebuildRef = new Runnable[1];
+        rebuildRef[0] = new Runnable() {
+            @Override
+            public void run() {
+                list.removeAllViews();
+                JSONArray arr = Store.accounts(MainActivity.this);
+                if (arr.length() == 0) {
+                    TextView empty = new TextView(MainActivity.this);
+                    empty.setText("还没有账号。点下方「添加账号」登录一个。");
+                    empty.setTextSize(13);
+                    empty.setPadding(dp(8), dp(16), dp(8), dp(16));
+                    empty.setTextColor(getResources().getColor(R.color.muted));
+                    list.addView(empty);
+                    return;
+                }
+                for (int i = 0; i < arr.length(); i++) {
+                    final String phone = arr.optString(i);
+                    TextView row = new TextView(MainActivity.this);
+                    row.setTextSize(14);
+                    row.setPadding(dp(8), dp(12), dp(8), dp(12));
+                    String status = Store.isLoggedIn(MainActivity.this, phone) ? "已登录" : "未登录";
+                    status += Store.enabled(MainActivity.this, phone) ? " · 启用" : " · 停用";
+                    String note = Store.note(MainActivity.this, phone);
+                    if (!note.isEmpty()) {
+                        status += " · " + note;
+                    }
+                    long exch = Store.lastRenewOk(MainActivity.this, phone);
+                    status += exch > 0 ? " · 换票 " + Store.fmt(exch, "MM-dd HH:mm")
+                            : " · 未换票";
+                    if (Store.exchangeFail(MainActivity.this, phone)) {
+                        status += " · 待补换";
+                    }
+                    row.setText((i + 1) + ". " + maskPhone(phone) + "\n" + status);
+                    row.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            showAccountEditor(phone, rebuildRef[0]);
+                        }
+                    });
+                    list.addView(row);
+                    View line = new View(MainActivity.this);
+                    line.setBackgroundColor(0xFFE7DDCC);
+                    line.setLayoutParams(new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, 1));
+                    list.addView(line);
+                }
+            }
+        };
+        final Runnable rebuild = rebuildRef[0];
+
+        add.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showLoginDialog(null, rebuild);
+            }
+        });
+        imp.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+                promptBackup(false);
+            }
+        });
+        exp.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+                promptBackup(true);
+            }
+        });
+
+        rebuild.run();
+        dlg.show();
     }
 
-    // ---------- 登录（手机号+短信验证码，登录一次自动续期） ----------
-    private void showLoginDialog() {
+    private void showAccountEditor(final String phone, final Runnable refreshList) {
+        LinearLayout lay = new LinearLayout(this);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        lay.setPadding(dp(18), dp(8), dp(18), 0);
+
+        TextView phoneView = new TextView(this);
+        phoneView.setTextSize(14);
+        phoneView.setText("手机号：" + maskPhone(phone) + "（不可修改）");
+        lay.addView(phoneView);
+
+        final EditText note = new EditText(this);
+        note.setHint("备注（可选）");
+        note.setText(Store.note(this, phone));
+        lay.addView(note);
+
+        final CheckBox enabled = new CheckBox(this);
+        enabled.setText("启用此账号（参与按顺序打卡）");
+        enabled.setChecked(Store.enabled(this, phone));
+        lay.addView(enabled);
+
+        LinearLayout ops = new LinearLayout(this);
+        ops.setOrientation(LinearLayout.HORIZONTAL);
+        ops.setPadding(0, dp(8), 0, 0);
+        Button up = smallButton("上移");
+        Button down = smallButton("下移");
+        Button relogin = smallButton("重新登录");
+        Button del = smallButton("删除");
+        ops.addView(up, weightParams());
+        ops.addView(down, weightParams());
+        ops.addView(relogin, weightParams());
+        ops.addView(del, weightParams());
+        lay.addView(ops);
+
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("编辑账号")
+                .setView(lay)
+                .setPositiveButton("保存", null)
+                .setNegativeButton("取消", null)
+                .create();
+
+        dlg.setOnShowListener(new DialogInterface.OnShowListener() {
+            @Override
+            public void onShow(DialogInterface di) {
+                dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(
+                        new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                Store.setNote(MainActivity.this, phone, note.getText().toString().trim());
+                                Store.setEnabled(MainActivity.this, phone, enabled.isChecked());
+                                dlg.dismiss();
+                                refreshList.run();
+                                refreshUi();
+                                CheckinScheduler.scheduleAll(MainActivity.this);
+                            }
+                        });
+            }
+        });
+
+        up.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Store.moveAccount(MainActivity.this, phone, -1);
+                dlg.dismiss();
+                refreshList.run();
+                refreshUi();
+            }
+        });
+        down.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Store.moveAccount(MainActivity.this, phone, 1);
+                dlg.dismiss();
+                refreshList.run();
+                refreshUi();
+            }
+        });
+        relogin.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+                showLoginDialog(phone, refreshList);
+            }
+        });
+        del.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("删除账号")
+                        .setMessage("删除 " + maskPhone(phone) + " 的登录令牌和会话？")
+                        .setPositiveButton("删除", new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d, int which) {
+                                Store.removeAccount(MainActivity.this, phone);
+                                dlg.dismiss();
+                                refreshList.run();
+                                refreshUi();
+                                queryStatusAsync();
+                                CheckinScheduler.scheduleAll(MainActivity.this);
+                                Store.addLog(MainActivity.this, "账号：已删除一个账号");
+                            }
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+            }
+        });
+        dlg.show();
+    }
+
+    private Button smallButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(12);
+        b.setPadding(dp(6), dp(4), dp(6), dp(4));
+        return b;
+    }
+
+    private LinearLayout.LayoutParams weightParams() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(2), 0, dp(2), 0);
+        return lp;
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
+    }
+
+    // ---------- 登录（添加账号 / 重新登录） ----------
+    private void showLoginDialog(final String prefillPhone, final Runnable onSuccess) {
         LinearLayout lay = new LinearLayout(this);
         lay.setOrientation(LinearLayout.VERTICAL);
         float d = getResources().getDisplayMetrics().density;
@@ -354,7 +721,10 @@ public class MainActivity extends Activity {
         final EditText etPhone = new EditText(this);
         etPhone.setHint("手机号（统一认证绑定的号码）");
         etPhone.setInputType(InputType.TYPE_CLASS_PHONE);
-        etPhone.setText(Store.phone(this));
+        etPhone.setText(prefillPhone == null ? "" : prefillPhone);
+        if (prefillPhone != null) {
+            etPhone.setEnabled(false);
+        }
 
         final Button btnSend = new Button(this);
         btnSend.setAllCaps(false);
@@ -367,7 +737,9 @@ public class MainActivity extends Activity {
         TextView tvHint = new TextView(this);
         tvHint.setTextSize(12);
         tvHint.setTextColor(getResources().getColor(R.color.muted));
-        tvHint.setText("登录一次即可，之后 App 自动续期（无需再收短信）。\n如收不到短信，请确认该号码已绑定学校统一认证。");
+        tvHint.setText(prefillPhone == null
+                ? "每个账号只需登录一次；登录后加入列表，按顺序打卡，并参加每 2 小时统一换票。"
+                : "该账号手机号不可修改；重新登录后参加每 2 小时统一换票。");
 
         lay.addView(etPhone);
         lay.addView(btnSend);
@@ -375,7 +747,7 @@ public class MainActivity extends Activity {
         lay.addView(tvHint);
 
         final AlertDialog dlg = new AlertDialog.Builder(this)
-                .setTitle("手机号登录")
+                .setTitle(prefillPhone == null ? "添加打卡账号" : "重新登录账号")
                 .setView(lay)
                 .setPositiveButton("登录", null)
                 .setNegativeButton("取消", null)
@@ -387,6 +759,12 @@ public class MainActivity extends Activity {
                 final String phone = etPhone.getText().toString().trim();
                 if (phone.length() < 11) {
                     Toast.makeText(MainActivity.this, "请输入 11 位手机号", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (prefillPhone == null && !Store.hasAccount(MainActivity.this, phone)
+                        && Store.accountCount(MainActivity.this) >= MAX_ACCOUNTS) {
+                    Toast.makeText(MainActivity.this, "账号数量已达上限 20 个",
+                            Toast.LENGTH_LONG).show();
                     return;
                 }
                 btnSend.setEnabled(false);
@@ -435,8 +813,8 @@ public class MainActivity extends Activity {
         dlg.setOnShowListener(new DialogInterface.OnShowListener() {
             @Override
             public void onShow(DialogInterface di) {
-                dlg.getButton(AlertDialog.BUTTON_POSITIVE)
-                        .setOnClickListener(new View.OnClickListener() {
+                dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(
+                        new View.OnClickListener() {
                             @Override
                             public void onClick(View v) {
                                 final String phone = etPhone.getText().toString().trim();
@@ -464,11 +842,20 @@ public class MainActivity extends Activity {
                                             public void run() {
                                                 if (fErr == null) {
                                                     dlg.dismiss();
-                                                    Store.addLog(MainActivity.this, "登录成功（" + maskPhone(phone) + "）");
+                                                    Store.addLog(MainActivity.this,
+                                                            "登录成功（" + maskPhone(phone) + "），账号已加入列表");
+                                                    if (Store.nextExchange(MainActivity.this) <= 0) {
+                                                        CheckinScheduler.armExchange(MainActivity.this,
+                                                                CheckinScheduler.EXCHANGE_INTERVAL_MS);
+                                                    }
+                                                    CheckinScheduler.scheduleAll(MainActivity.this);
                                                     refreshUi();
                                                     queryStatusAsync();
+                                                    if (onSuccess != null) {
+                                                        onSuccess.run();
+                                                    }
                                                     Toast.makeText(MainActivity.this,
-                                                            "登录成功，已开启自动续期",
+                                                            "登录成功，账号已加入列表（2 小时统一换票）",
                                                             Toast.LENGTH_LONG).show();
                                                 } else {
                                                     ok.setEnabled(true);
@@ -494,6 +881,168 @@ public class MainActivity extends Activity {
         dlg.show();
     }
 
+    // ---------- 加密备份导入/导出 ----------
+    private void promptBackup(final boolean export) {
+        final EditText pw = new EditText(this);
+        pw.setHint("备份密码（至少 4 位）");
+        pw.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        new AlertDialog.Builder(this)
+                .setTitle(export ? "导出账号备份" : "导入账号备份")
+                .setMessage("备份包含所有账号的登录令牌与会话，必须用密码加密。\n请设置一个密码并妥善保管。")
+                .setView(pw)
+                .setPositiveButton("继续", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        String p = pw.getText().toString();
+                        if (p.length() < 4) {
+                            Toast.makeText(MainActivity.this, "密码至少 4 位",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        pendingBackupPassword = p;
+                        if (export) {
+                            Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                            i.addCategory(Intent.CATEGORY_OPENABLE);
+                            i.setType("application/octet-stream");
+                            i.putExtra(Intent.EXTRA_TITLE, "平安打卡备份-"
+                                    + new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
+                                    .format(new Date()) + ".csbak");
+                            startActivityForResult(i, REQ_EXPORT);
+                        } else {
+                            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                            i.addCategory(Intent.CATEGORY_OPENABLE);
+                            i.setType("*/*");
+                            startActivityForResult(i, REQ_IMPORT);
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            pendingBackupPassword = "";
+            return;
+        }
+        final Uri uri = data.getData();
+        final boolean export = requestCode == REQ_EXPORT;
+        if (requestCode != REQ_EXPORT && requestCode != REQ_IMPORT) {
+            return;
+        }
+        final String password = pendingBackupPassword;
+        pendingBackupPassword = "";
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String msg;
+                boolean ok = true;
+                int imported = 0;
+                try {
+                    if (export) {
+                        String plain = Backup.exportJson(MainActivity.this);
+                        String sealed = Backup.seal(plain, password);
+                        writeUri(uri, sealed);
+                        msg = "已导出 " + Store.accountCount(MainActivity.this) + " 个账号。";
+                    } else {
+                        String envelope = readUri(uri);
+                        String plain = Backup.open(envelope, password);
+                        imported = Backup.importJson(MainActivity.this, plain);
+                        msg = "已导入 " + imported + " 个账号；同号账号已用备份覆盖。";
+                    }
+                } catch (Exception e) {
+                    ok = false;
+                    msg = "失败：" + e.getMessage();
+                }
+                final String fMsg = msg;
+                final boolean fOk = ok;
+                final int fImported = imported;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle(fOk ? (export ? "备份完成" : "导入完成") : "操作失败")
+                                .setMessage(fMsg)
+                                .setPositiveButton("知道了", null)
+                                .show();
+                        refreshUi();
+                        if (!export && fOk) {
+                            CheckinScheduler.scheduleAll(MainActivity.this);
+                            CheckinScheduler.armExchange(MainActivity.this, 60_000L);
+                            queryStatusAsync();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private String readUri(Uri uri) throws Exception {
+        InputStream in = getContentResolver().openInputStream(uri);
+        if (in == null) {
+            throw new Exception("无法读取文件");
+        }
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > 5_000_000) {
+                    throw new Exception("备份文件过大（超过 5MB）");
+                }
+                bos.write(buf, 0, n);
+            }
+            return new String(bos.toByteArray(), "UTF-8");
+        } finally {
+            in.close();
+        }
+    }
+
+    private void writeUri(Uri uri, String text) throws Exception {
+        OutputStream out = getContentResolver().openOutputStream(uri);
+        if (out == null) {
+            throw new Exception("无法写入文件");
+        }
+        try {
+            out.write(text.getBytes("UTF-8"));
+            out.flush();
+        } finally {
+            out.close();
+        }
+    }
+
+    // ---------- 运行日志 ----------
+    private void showLogDialog() {
+        JSONArray arr = Store.logs(this);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) {
+                continue;
+            }
+            sb.append(Store.fmt(o.optLong("ts"), "MM-dd HH:mm:ss")).append("  ")
+                    .append(o.optString("t")).append("\n");
+        }
+        if (sb.length() == 0) {
+            sb.append(getString(R.string.log_empty));
+        }
+        ScrollView sv = new ScrollView(this);
+        TextView tv = new TextView(this);
+        tv.setTextSize(12);
+        tv.setText(sb.toString());
+        tv.setPadding(30, 20, 30, 20);
+        sv.addView(tv);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.log_label)
+                .setView(sv)
+                .setPositiveButton("关闭", null)
+                .show();
+    }
+
     private String maskPhone(String p) {
         if (p == null || p.isEmpty()) {
             return "未知号码";
@@ -502,6 +1051,13 @@ public class MainActivity extends Activity {
             return p;
         }
         return p.substring(0, 3) + "****" + p.substring(p.length() - 4);
+    }
+
+    private static void append(StringBuilder sb, String text) {
+        if (sb.length() > 0) {
+            sb.append("；");
+        }
+        sb.append(text);
     }
 
     // ---------- 白名单 ----------

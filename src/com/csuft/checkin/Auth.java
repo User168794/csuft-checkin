@@ -1,6 +1,7 @@
 package com.csuft.checkin;
 
 import android.content.Context;
+import android.util.Base64;
 
 import org.json.JSONObject;
 
@@ -31,6 +32,12 @@ final class Auth {
     /** 浏览器端表单附属字段（抓包原值）：fpVisitorId 为设备指纹（服务端仅记录使用） */
     private static final String FP_VISITOR_ID = "b15ed00ae1fe7a9ed6f67e4744ae4fef";
 
+    /** 会话换票/保活串行锁：防止多个班次或心跳同时动登录会话 */
+    private static final Object SESSION_LOCK = new Object();
+
+    /** 登录会话保活间隔 60 分钟 */
+    private static final long TOUCH_GAP_MS = 60L * 60 * 1000;
+
     /** 需要（重新）登录时抛出 */
     static final class NeedLogin extends Exception {
         NeedLogin(String msg) {
@@ -48,18 +55,146 @@ final class Auth {
     }
 
     // ---------- 令牌 ----------
-    /** 返回可用的 access_token；必要时自动续期；需登录时抛 NeedLogin */
+    /** 返回可用的 access_token；必要时先静默换票，再按需刷新；需登录时抛 NeedLogin */
     static String getValidToken(Context c) throws Exception {
-        String at = Store.accessToken(c);
-        long exp = Store.accessExp(c);
-        if (!at.isEmpty() && exp - System.currentTimeMillis() / 1000 > 300) {
-            return at;
+        synchronized (SESSION_LOCK) {
+            String at = Store.accessToken(c);
+            long exp = Store.accessExp(c);
+            if (!at.isEmpty() && exp - System.currentTimeMillis() / 1000 > 300) {
+                touchSession(c);
+                return at;
+            }
+            String rt = Store.refreshToken(c);
+            if (rt.isEmpty()) {
+                throw new NeedLogin("尚未登录，请先手机号登录");
+            }
+            try {
+                return refresh(c, rt);
+            } catch (NeedLogin e) {
+                // 刷新令牌已到期：再用登录会话换一次票
+                try {
+                    silentRenew(c, 5);
+                    String fresh = Store.accessToken(c);
+                    if (!fresh.isEmpty()) {
+                        return fresh;
+                    }
+                } catch (Exception ignored) {
+                }
+                throw e;
+            }
         }
-        String rt = Store.refreshToken(c);
-        if (rt.isEmpty()) {
-            throw new NeedLogin("尚未登录，请先手机号登录");
+    }
+
+    /** 用 CAS 登录会话重新走一次 SSO，换一张全新的平台令牌（不消耗短信） */
+    static void silentRenew(Context c, int maxTries) throws Exception {
+        silentRenew(c, maxTries, true, 0);
+    }
+
+    /** 自动换票专用：不等待、不限全局轮次，单轮在 deadline 前尽量多试；失败由闹钟立即接力 */
+    static void silentRenewFast(Context c, long deadline) throws Exception {
+        silentRenew(c, 8, false, deadline);
+    }
+
+    private static void silentRenew(Context c, int maxTries, boolean backoff,
+                                    long deadline) throws Exception {
+        synchronized (SESSION_LOCK) {
+            String who = Store.phone(c);
+            String tgc = Store.tgc(c);
+            if (tgc.isEmpty()) {
+                throw new NeedLogin("没有保存登录会话，请重新登录一次");
+            }
+            StringBuilder updated = new StringBuilder(tgc);
+            String platformTgc = fetchTgc("", tgc, maxTries, updated, backoff, deadline);
+            ensureAccount(c, who);
+            exchangeAndSave(c, platformTgc, deadline, who);
+            ensureAccount(c, who);
+            if (!Store.saveTgc(c, updated.toString())) {
+                Store.addLog(c, "登录会话：更新失败（下次换票可能失败）");
+            }
+            long now = System.currentTimeMillis();
+            Store.setLastTouch(c, now);
+            Store.setLastRenew(c, now);
+            Store.setLastRenewOk(c, now);
+            Store.setTgcOkAt(c, now);
+            Store.setTgcFailAt(c, 0);
+            Store.setExchangeFail(c, who, false);
         }
-        return refresh(c, rt);
+    }
+
+    /** 网络返回后、写盘前确认目标账号没被删/切走，防止令牌写到别的账号 */
+    private static void ensureAccount(Context c, String expectedPhone) throws Exception {
+        if (expectedPhone == null) {
+            return;
+        }
+        if (expectedPhone.isEmpty()
+                || !expectedPhone.equals(Store.activePhone(c))
+                || !Store.hasAccount(c, expectedPhone)) {
+            throw new Exception("账号已变更，放弃写入");
+        }
+    }
+
+    /** 轻触 CAS 会话，避免闲置被回收；60 分钟内不重复 */
+    static void touchSession(Context c) {
+        long now = System.currentTimeMillis();
+        long prev = Store.lastTouch(c);
+        if (now - prev < TOUCH_GAP_MS) {
+            return;
+        }
+        synchronized (SESSION_LOCK) {
+            now = System.currentTimeMillis();
+            prev = Store.lastTouch(c);
+            if (now - prev < TOUCH_GAP_MS) {
+                return;
+            }
+            String tgc = Store.tgc(c);
+            if (tgc.isEmpty()) {
+                return;
+            }
+            try {
+                HttpReply mr = getRef(loginPageUrl(), "TGC=" + tgc, CAS + "/");
+                String next = cookieValue(mr.cookies, "TGC");
+                if (!next.isEmpty()) {
+                    Store.saveTgc(c, next);
+                }
+                Store.setLastTouch(c, now);
+                if (mr.status == 302 && mr.location.contains("ticket=ST-")) {
+                    Store.setTgcOkAt(c, now);
+                    Store.setTgcFailAt(c, 0);
+                    if (now - prev > 6L * 3600 * 1000) {
+                        Store.addLog(c, "会话保活：正常");
+                    }
+                    long saved = Store.tgcSavedAt(c);
+                    if (saved > 0 && now - saved >= 7L * 24 * 3600 * 1000
+                            && !Store.tgc7dLogged(c)) {
+                        Store.addLog(c, "会话保活：登录会话已存活超过 7 天");
+                        Store.setTgc7dLogged(c, true);
+                    }
+                } else {
+                    Store.setTgcFailAt(c, now);
+                    Store.addLog(c, "会话保活：会话可能已失效（HTTP " + mr.status + "）");
+                }
+            } catch (Exception e) {
+                Store.setLastTouch(c, now);
+                Store.setTgcFailAt(c, now);
+                Store.addLog(c, "会话保活：网络异常（" + e.getMessage() + "）");
+            }
+        }
+    }
+
+    /** 从 JWT 里取到期时间（秒）；失败返回 0 */
+    static long jwtExp(String token) {
+        try {
+            String[] parts = token.split("\\.");
+            if (parts.length < 2) {
+                return 0;
+            }
+            byte[] raw = Base64.decode(parts[1],
+                    Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+            JSONObject o = new JSONObject(new String(raw, "UTF-8"));
+            return o.optLong("exp", 0);
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
     /** refresh_token → 新令牌（保存换发的新 refresh_token） */
@@ -73,7 +208,42 @@ final class Auth {
         }
         String rt2 = j.optString("refresh_token", rt);
         Store.saveTokens(c, at, rt2, j.optLong("expires_in", 3599));
+        Store.setRefreshExp(c, jwtExp(rt2));
         return at;
+    }
+
+    private static void exchangeAndSave(Context c, String tgc) throws Exception {
+        exchangeAndSave(c, tgc, 0, null);
+    }
+
+    /** 用平台换票码换取令牌并保存；expectedPhone 非空时写盘前复核账号未变 */
+    private static void exchangeAndSave(Context c, String tgc, long deadline,
+                                        String expectedPhone) throws Exception {
+        String q = "tenantId=000000&tgc=" + URLEncoder.encode(tgc, "UTF-8")
+                + "&grant_type=cas&scope=all";
+        String ref = CheckinCore.BASE + "/login?tgc=" + URLEncoder.encode(tgc, "UTF-8");
+        JSONObject j = postJson(CheckinCore.BASE + "/api/flySource-auth/oauth/token?" + q,
+                null, ref, deadline);
+        String at = j.optString("access_token", "");
+        String rt = j.optString("refresh_token", "");
+        if (at.isEmpty() || rt.isEmpty()) {
+            StringBuilder msg = new StringBuilder("换票响应缺少必要令牌");
+            String err = j.optString("error", "");
+            String desc = j.optString("error_description", "");
+            String hint = j.optString("msg", "");
+            if (!err.isEmpty()) {
+                msg.append("：").append(err);
+            }
+            if (!desc.isEmpty()) {
+                msg.append("（").append(desc).append("）");
+            } else if (!hint.isEmpty()) {
+                msg.append("（").append(hint).append("）");
+            }
+            throw new Exception(msg.toString());
+        }
+        ensureAccount(c, expectedPhone);
+        Store.saveTokens(c, at, rt, j.optLong("expires_in", 3599));
+        Store.setRefreshExp(c, jwtExp(rt));
     }
 
     // ---------- 手机号登录 ----------
@@ -135,43 +305,113 @@ final class Auth {
         if (tgcSess.isEmpty()) {
             throw new Exception("登录未通过（未取得 CAS 会话票据）");
         }
-        String tgc = fetchTgc(r.location, tgcSess);
-        String q = "tenantId=000000&tgc=" + URLEncoder.encode(tgc, "UTF-8")
-                + "&grant_type=cas&scope=all";
-        String ref = CheckinCore.BASE + "/login?tgc=" + URLEncoder.encode(tgc, "UTF-8");
-        JSONObject j = postJson(CheckinCore.BASE + "/api/flySource-auth/oauth/token?" + q, null, ref);
-        String at = j.optString("access_token", "");
-        String rt = j.optString("refresh_token", "");
-        if (at.isEmpty() || rt.isEmpty()) {
-            throw new Exception("换票失败：" + j);
+        synchronized (Store.ACCOUNT_LOCK) {
+        synchronized (SESSION_LOCK) {
+            if (!Store.hasAccount(c, phone) && Store.accountCount(c) >= 20) {
+                throw new Exception("账号数量已达上限 20 个，请先删除不用的账号");
+            }
+            Store.setPhone(c, phone);
+            if (!phone.equals(Store.activePhone(c))) {
+                throw new Exception("账号切换失败，请重试");
+            }
+            StringBuilder sessionOut = new StringBuilder(tgcSess);
+            String tgc = fetchTgc(r.location, tgcSess, 19, sessionOut);
+            ensureAccount(c, phone);
+            exchangeAndSave(c, tgc, 0, phone);
+            ensureAccount(c, phone);
+            boolean tgcSaved = Store.saveTgc(c, sessionOut.toString());
+            Store.addLog(c, tgcSaved ? "登录会话：已保存（自动换票可用）"
+                    : "登录会话：保存失败（自动换票不可用）");
+            long now = System.currentTimeMillis();
+            Store.setLastTouch(c, now);
+            Store.setLastRenew(c, now);
+            Store.setLastRenewOk(c, now);
+            Store.setTgcSavedAt(c, now);
+            Store.setTgcOkAt(c, now);
+            Store.setTgcFailAt(c, 0);
+            Store.setTgc7dLogged(c, false);
+            Store.setExchangeFail(c, phone, false);
+            try {
+                silentRenew(c, 8);
+                Store.addLog(c, "首次换票：成功");
+            } catch (Exception e) {
+                Store.addLog(c, "首次换票：失败（" + e.getMessage() + "）");
+            }
         }
-        Store.saveTokens(c, at, rt, j.optLong("expires_in", 3599));
-        Store.setPhone(c, phone);
+        }
+    }
+
+    private static String fetchTgc(String firstTicket, String tgcSess) throws Exception {
+        return fetchTgc(firstTicket, tgcSess, 19, null, true, 0);
+    }
+
+    private static String fetchTgc(String firstTicket, String tgcSess, int maxTries,
+                                   StringBuilder tgcOut) throws Exception {
+        return fetchTgc(firstTicket, tgcSess, maxTries, tgcOut, true, 0);
     }
 
     /**
      * 走换票跳转链取 tgc。服务端偶发随机拒绝（实测与请求头/会话/连接完全无关——2026-10-10 凌晨
-     * 浏览器抓包实锤：会话接力完美仍 7/7 全败；坏窗口可持续数十秒），失败即用 TGC 重新出票重试，
-     * 退避间隔从 0.7s 渐增至 8s，共 19 次尝试（约 1 分钟）。
+     * 浏览器抓包实锤：会话接力完美仍 7/7 全败；坏窗口可持续数十秒），失败即用 TGC 重新出票重试。
+     * backoff=true 用于登录（0.7s 渐增至 8s）；backoff=false 用于自动换票（不 sleep，闹钟立即接力）。
+     * deadline>0 时单轮到点即退出；tgcOut 带回 CAS 可能轮换的新会话值。
      */
-    private static String fetchTgc(String firstTicket, String tgcSess) throws Exception {
+    private static String fetchTgc(String firstTicket, String tgcSess, int maxTries,
+                                   StringBuilder tgcOut, boolean backoff,
+                                   long deadline) throws Exception {
         int[] sleeps = {700, 700, 1000, 1000, 1500, 1500, 2000, 2000, 3000, 3000,
                 4000, 4000, 5000, 5000, 5000, 6000, 6000, 8000};
         String ticket = firstTicket == null ? "" : firstTicket;
         String tgc = "";
         String last = "";
-        for (int i = 0; i <= sleeps.length && tgc.isEmpty(); i++) {
+        boolean reissueDead = false;
+        int reissueStatus = 0;
+        boolean timedOut = false;
+        int tries = Math.max(1, Math.min(maxTries, sleeps.length + 1));
+        for (int i = 0; i < tries && tgc.isEmpty(); i++) {
+            if (deadline > 0 && System.currentTimeMillis() >= deadline) {
+                last = "（本轮时间用尽）";
+                timedOut = true;
+                break;
+            }
             if (ticket.isEmpty()) {
-                // CAS 会话在手：走统一认证 SSO 静默出新票
-                HttpReply mr = getRef(loginPageUrl(), "TGC=" + tgcSess, CAS + "/");
-                if (mr.status == 302 && mr.location.contains("ticket=ST-")) {
-                    ticket = mr.location;
-                } else {
-                    last = "（重出票 HTTP " + mr.status + "）";
+                if (tgcSess.isEmpty()) {
+                    last = "（没有可用的登录会话）";
                     break;
                 }
+                // CAS 会话在手：走统一认证 SSO 静默出新票
+                HttpReply mr = getRef(loginPageUrl(), "TGC=" + tgcSess, CAS + "/", deadline);
+                String next = cookieValue(mr.cookies, "TGC");
+                if (!next.isEmpty()) {
+                    tgcSess = next;
+                    if (tgcOut != null) {
+                        tgcOut.setLength(0);
+                        tgcOut.append(next);
+                    }
+                }
+                if (mr.status == 302 && mr.location.contains("ticket=ST-")) {
+                    ticket = mr.location;
+                    reissueDead = false;
+                } else {
+                    last = "（重出票 HTTP " + mr.status + "）";
+                    // 200=登录页、302 无 ticket=会话不被接受；5xx/网络错误才是临时故障
+                    reissueDead = mr.status == 200 || mr.status == 302;
+                    reissueStatus = mr.status;
+                    if (i + 1 < tries && backoff) {
+                        sleepQuiet(sleeps[Math.min(i, sleeps.length - 1)]);
+                    }
+                    continue;
+                }
             }
-            HttpReply h1 = getRef(ticket, null, CAS + "/");
+            HttpReply h1 = getRef(ticket, null, CAS + "/", deadline);
+            String next1 = cookieValue(h1.cookies, "TGC");
+            if (!next1.isEmpty()) {
+                tgcSess = next1;
+                if (tgcOut != null) {
+                    tgcOut.setLength(0);
+                    tgcOut.append(next1);
+                }
+            }
             Matcher m1 = Pattern.compile("tgc=([A-Za-z0-9\\-_]+)").matcher(h1.location);
             if (m1.find()) {
                 tgc = m1.group(1);
@@ -179,7 +419,15 @@ final class Auth {
             }
             String s1 = cookieValue(h1.cookies, "JSESSIONID");
             HttpReply h2 = getRef(CheckinCore.BASE + "/api/flySource-cas/casLogin",
-                    s1.isEmpty() ? null : "JSESSIONID=" + s1, CAS + "/");
+                    s1.isEmpty() ? null : "JSESSIONID=" + s1, CAS + "/", deadline);
+            String next2 = cookieValue(h2.cookies, "TGC");
+            if (!next2.isEmpty()) {
+                tgcSess = next2;
+                if (tgcOut != null) {
+                    tgcOut.setLength(0);
+                    tgcOut.append(next2);
+                }
+            }
             Matcher m2 = Pattern.compile("tgc=([A-Za-z0-9\\-_]+)").matcher(h2.location);
             if (m2.find()) {
                 tgc = m2.group(1);
@@ -187,20 +435,31 @@ final class Auth {
             }
             last = "（第 " + (i + 1) + " 次跳转 HTTP " + h2.status + "）";
             ticket = "";            // 票据一次性：失败即作废，下一轮重新出票
-            if (i < sleeps.length) {
-                try {
-                    Thread.sleep(sleeps[i]);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new Exception("登录已取消");
-                }
+            if (i + 1 < tries && backoff) {
+                sleepQuiet(sleeps[Math.min(i, sleeps.length - 1)]);
             }
         }
         if (tgc.isEmpty()) {
-            throw new Exception("登录换票未完成" + last + "（学校服务器繁忙），已自动重试近 1 分钟；"
-                    + "请稍等 1~2 分钟后再次点击登录");
+            if (timedOut) {
+                throw new Exception("本轮时间用尽，立即继续");
+            }
+            if (reissueDead) {
+                throw new NeedLogin("登录会话已失效（重出票 HTTP " + reissueStatus
+                        + "），请重新登录");
+            }
+            throw new Exception("登录换票未完成" + last + "（学校服务器繁忙，已尝试 "
+                    + tries + " 次）");
         }
         return tgc;
+    }
+
+    private static void sleepQuiet(long ms) throws Exception {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new Exception("登录已取消");
+        }
     }
 
     // ---------- HTTP 小件 ----------
@@ -294,15 +553,43 @@ final class Auth {
 
     /** 浏览器导航式 GET（换票跳转链 1:1：完整浏览器 Accept，按需带 Referer，不带 Origin） */
     private static HttpReply getRef(String url, String cookies, String referer) throws Exception {
-        return send("GET", url, null, cookies, true, referer, true);
+        return getRef(url, cookies, referer, 0);
+    }
+
+    private static HttpReply getRef(String url, String cookies, String referer,
+                                    long deadline) throws Exception {
+        return send("GET", url, null, cookies, true, referer, true, deadline);
     }
 
     private static HttpReply send(String method, String url, String formBody,
                                   String cookies, boolean noRedirect,
                                   String referer, boolean nav) throws Exception {
+        return send(method, url, formBody, cookies, noRedirect, referer, nav, 0);
+    }
+
+    private static HttpReply send(String method, String url, String formBody,
+                                  String cookies, boolean noRedirect,
+                                  String referer, boolean nav, long deadline) throws Exception {
+        if (deadline > 0) {
+            long remain = deadline - System.currentTimeMillis();
+            if (remain <= 0) {
+                throw new Exception("本轮时间用尽，立即继续");
+            }
+            int cap = (int) Math.max(2000L, remain / 2);
+            HttpURLConnection probe = (HttpURLConnection) new URL(url).openConnection();
+            probe.setConnectTimeout(Math.min(15000, cap));
+            probe.setReadTimeout(Math.min(30000, cap));
+            return sendWith(probe, method, url, formBody, cookies, noRedirect, referer, nav);
+        }
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(30000);
+        return sendWith(conn, method, url, formBody, cookies, noRedirect, referer, nav);
+    }
+
+    private static HttpReply sendWith(HttpURLConnection conn, String method, String url,
+                                      String formBody, String cookies, boolean noRedirect,
+                                      String referer, boolean nav) throws Exception {
         conn.setRequestMethod(method);
         conn.setInstanceFollowRedirects(!noRedirect);
         conn.setRequestProperty("User-Agent", Secrets.UA);
@@ -399,7 +686,12 @@ final class Auth {
 
     /** POST 空体并解析 JSON；可带 cookie 与 Referer（换票请求 1:1 浏览器） */
     private static JSONObject postJson(String url, String cookies, String referer) throws Exception {
-        HttpReply r = send("POST", url, "", cookies, false, referer);
+        return postJson(url, cookies, referer, 0);
+    }
+
+    private static JSONObject postJson(String url, String cookies, String referer,
+                                       long deadline) throws Exception {
+        HttpReply r = send("POST", url, "", cookies, false, referer, false, deadline);
         String body = r.body == null ? "" : r.body.trim();
         if (body.startsWith("<")) {
             throw new Exception("接口返回网页而非数据（HTTP " + r.status + "）");

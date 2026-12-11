@@ -37,8 +37,10 @@ echo "[3/7] javac"
   "$PROJ/src/com/csuft/checkin/CheckinScheduler.java" \
   "$PROJ/src/com/csuft/checkin/TriggerReceiver.java" \
   "$PROJ/src/com/csuft/checkin/Auth.java" \
+  "$PROJ/src/com/csuft/checkin/Backup.java" \
   "$PROJ/src/com/csuft/checkin/Notify.java" \
   "$PROJ/src/com/csuft/checkin/Store.java" \
+  "$PROJ/src/com/csuft/checkin/SecureStore.java" \
   "$PROJ/src/com/csuft/checkin/Secrets.java" \
   "$BUILD/gen/com/csuft/checkin/R.java"
 
