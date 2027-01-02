@@ -8,3 +8,17 @@ debug.keystore
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# 桌面版运行与构建产物
+__pycache__/
+*.pyc
+desktop/build/
+desktop/dist/
+desktop/*.exe
+desktop/*.spec
+desktop/data/
+desktop/logs/
+desktop/mitm_capture/
+desktop/config/*.json
+desktop/assets/check_icon.png
+desktop/assets/app_icon.ico

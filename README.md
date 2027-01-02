@@ -1,8 +1,18 @@
 # 平安打卡 · csuft-checkin
 
-> 中南林业科技大学学工部「平安打卡」的 Android 自动化客户端（当前代码版本 **v2.21**）—— 支持多账号管理与按序打卡，手机号短信登录一次后借助 `rememberMe` 7 天持久会话与 2 小时统一换票延长免重登周期；每日定时窗口自动执行 + 结果复核通知。纯 HTTP 实现：运行时无需微信、也不需要服务器；仓库仅提供核心源码与技术文档，**不直接提供预编译 APK**。
+> 中南林业科技大学学工部「平安打卡」多端自动化客户端仓库：包含 **Android 客户端**（当前代码版本 **v2.21**）与全新精简整合的 **Windows 桌面端**（[`desktop/`](desktop/README.md) · **The Spider 平安打卡专版**）。  
+> Android 端仓库仅提供核心源码与技术文档（不提供预编译 APK）；Windows 桌面端在保留三合一保活与内置 `mitmproxy` 抓包提取 `openid` 能力的同时，提供打包好的单文件 `.exe`（见 GitHub Releases）。
 
 个人自用工具，仅供学习交流。**使用须知与免责声明见文末。**
+
+## 🖥️ Windows 桌面端（`desktop/` · The Spider 专版）
+
+从 The Spider 精简整合的独立桌面版（Windows + PySide6），**移除了无关功能模块，仅保留平安打卡与抓包取号**：
+
+- **内置轻量抓包（`mitmproxy`）**：一键安装用户级根证书并开启本地代理，仅监听学校域名自动捕获你的 28 位微信 `openid`（捕获成功立即停止代理并清理临时目录），走 `grant_type=wxapp` 签发 **18.56 天 `access_token` 且支持无限无感重签**。
+- **三合一登录方式**：同时支持 **微信抓包 `openid`**、**CAS 短信（`rememberMe=true` 7 天 TGC + 2h 换票）**、**CAS 学号密码直登（RSA 公钥加密）**。
+- **本地安全保护**：所有凭据采用 Windows **DPAPI** (`CryptProtectData`) 加密存放于 `%APPDATA%\TheSpiderCheckin\`，运行日志与诊断输出自动脱敏，异常退出下次启动自动恢复系统代理；支持密码加密 `.spiderbak` 备份导入导出。
+- 详情与从源码打包见 [desktop/README.md](desktop/README.md)，开箱即用的 `TheSpiderCheckin.exe` 请从本仓库 **Releases** 页面下载。
 
 ## ✨ 功能特性
 

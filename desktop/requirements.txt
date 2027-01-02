@@ -1,0 +1,6 @@
+PySide6>=6.7.0
+curl_cffi>=0.10.0
+cryptography>=43.0.0
+mitmproxy>=11.0.0
+Pillow>=10.4.0
+pywin32>=306; sys_platform == "win32"
