@@ -394,12 +394,20 @@ public class MainActivity extends Activity {
             int logged = 0;
             int enabled = 0;
             long latest = 0;
+            long minExpMs = Long.MAX_VALUE;
             StringBuilder pending = new StringBuilder();
+            StringBuilder dead = new StringBuilder();
             JSONArray arr = Store.accounts(this);
             for (int i = 0; i < arr.length(); i++) {
                 String phone = arr.optString(i);
                 if (Store.isLoggedIn(this, phone)) {
                     logged++;
+                    if (Store.enabled(this, phone)) {
+                        long expSec = Store.refreshExp(this, phone);
+                        if (expSec > 0 && expSec * 1000L < minExpMs) {
+                            minExpMs = expSec * 1000L;
+                        }
+                    }
                 }
                 if (Store.enabled(this, phone)) {
                     enabled++;
@@ -410,6 +418,12 @@ public class MainActivity extends Activity {
                         pending.append("、");
                     }
                     pending.append(i + 1).append("号");
+                }
+                if (Store.isLoggedIn(this, phone) && Store.tgcDead(this, phone)) {
+                    if (dead.length() > 0) {
+                        dead.append("、");
+                    }
+                    dead.append(i + 1).append("号");
                 }
             }
             long next = Store.nextExchange(this);
@@ -423,8 +437,10 @@ public class MainActivity extends Activity {
                 nextText = Store.fmt(next, "MM-dd HH:mm");
             }
             tvAuth.setText("账号 " + total + " 个 · 已登录 " + logged + " · 启用 " + enabled
-                    + "\n上次换票 " + lastText + "\n下次换票 " + nextText
-                    + (pending.length() > 0 ? "\n换票待补换：" + pending : ""));
+                    + "\n上次换票 " + lastText + " · 下次 " + nextText
+                    + (minExpMs < Long.MAX_VALUE ? "\n打卡令牌最短有效至 " + Store.fmt(minExpMs, "MM-dd HH:mm") : "")
+                    + (pending.length() > 0 ? "\n换票待补换：" + pending : "")
+                    + (dead.length() > 0 ? "\n会话已失效（请重登）：" + dead : ""));
             tvAuth.setTextColor(getResources().getColor(
                     logged > 0 ? R.color.muted : R.color.accent));
             btnAuth.setText("管理账号");
@@ -537,8 +553,15 @@ public class MainActivity extends Activity {
                     long exch = Store.lastRenewOk(MainActivity.this, phone);
                     status += exch > 0 ? " · 换票 " + Store.fmt(exch, "MM-dd HH:mm")
                             : " · 未换票";
+                    long expSec = Store.refreshExp(MainActivity.this, phone);
+                    if (Store.isLoggedIn(MainActivity.this, phone) && expSec > 0) {
+                        status += " · 令牌至 " + Store.fmt(expSec * 1000L, "MM-dd HH:mm");
+                    }
                     if (Store.exchangeFail(MainActivity.this, phone)) {
                         status += " · 待补换";
+                    }
+                    if (Store.isLoggedIn(MainActivity.this, phone) && Store.tgcDead(MainActivity.this, phone)) {
+                        status += " · 会话已失效（请重登）";
                     }
                     row.setText((i + 1) + ". " + maskPhone(phone) + "\n" + status);
                     row.setOnClickListener(new View.OnClickListener() {
@@ -738,8 +761,8 @@ public class MainActivity extends Activity {
         tvHint.setTextSize(12);
         tvHint.setTextColor(getResources().getColor(R.color.muted));
         tvHint.setText(prefillPhone == null
-                ? "每个账号只需登录一次；登录后加入列表，按顺序打卡，并参加每 2 小时统一换票。"
-                : "该账号手机号不可修改；重新登录后参加每 2 小时统一换票。");
+                ? "每个账号只需登录一次（持久会话约 7 天，配合每 2 小时自动换票可顺延至约 14 天；失效时会提醒重登）。"
+                : "该账号手机号不可修改；重新登录后恢复 7 天持久会话并参加每 2 小时统一换票。");
 
         lay.addView(etPhone);
         lay.addView(btnSend);

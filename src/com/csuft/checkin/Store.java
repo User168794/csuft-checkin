@@ -264,10 +264,30 @@ final class Store {
         return sp(c).getLong(key(c, "refresh_exp"), 0);
     }
 
+    static long refreshExp(Context c, String phone) {
+        return sp(c).getLong("acct_" + phone + "_refresh_exp", 0);
+    }
+
     static void setRefreshExp(Context c, long exp) {
         if (exp > 0) {
             sp(c).edit().putLong(key(c, "refresh_exp"), exp).apply();
         }
+    }
+
+    static boolean tgcDead(Context c, String phone) {
+        return sp(c).getBoolean("acct_" + phone + "_tgc_dead", false);
+    }
+
+    static void setTgcDead(Context c, String phone, boolean b) {
+        sp(c).edit().putBoolean("acct_" + phone + "_tgc_dead", b).apply();
+    }
+
+    static long refreshWarnedExp(Context c, String phone) {
+        return sp(c).getLong("acct_" + phone + "_refresh_warned_exp", 0);
+    }
+
+    static void setRefreshWarnedExp(Context c, String phone, long exp) {
+        sp(c).edit().putLong("acct_" + phone + "_refresh_warned_exp", exp).apply();
     }
 
     static long lastTouch(Context c) {
@@ -437,6 +457,7 @@ final class Store {
         for (String k : new String[]{"access", "refresh", "access_exp", "refresh_exp",
                 "tgc_enc", "tgc_touch", "last_renew", "last_renew_ok", "exchange_fail",
                 "exchange_fail_since", "exchange_fail_notified",
+                "tgc_dead", "refresh_warned_exp",
                 "tgc_saved_at", "tgc_ok_at", "tgc_fail_at", "tgc_7d_logged"}) {
             e.remove(key(c, k));
         }

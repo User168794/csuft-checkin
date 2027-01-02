@@ -182,7 +182,8 @@ public class TriggerReceiver extends BroadcastReceiver {
             JSONArray arr = Store.accounts(ctx);
             for (int i = 0; i < arr.length(); i++) {
                 String phone = arr.optString(i);
-                if (!Store.enabled(ctx, phone) || !Store.isLoggedIn(ctx, phone)) {
+                if (!Store.enabled(ctx, phone) || !Store.isLoggedIn(ctx, phone)
+                        || Store.tgcDead(ctx, phone)) {
                     continue;
                 }
                 Store.setActive(ctx, phone);
@@ -251,8 +252,14 @@ public class TriggerReceiver extends BroadcastReceiver {
                     skip++;
                     continue;
                 }
+                if (Store.tgcDead(ctx, phone)) {
+                    Store.setExchangeFail(ctx, phone, false);
+                    skip++;
+                    continue;
+                }
                 if (Store.tgc(ctx).isEmpty()) {
                     Store.setExchangeFail(ctx, phone, false);
+                    Store.setTgcDead(ctx, phone, true);
                     Store.addLog(ctx, "换票闹钟：" + tag + " 没有登录会话，需重新登录");
                     fail++;
                     appendTag(loginTags, tag);
@@ -261,12 +268,14 @@ public class TriggerReceiver extends BroadcastReceiver {
                 try {
                     Auth.silentRenewFast(ctx, deadline);
                     Store.setExchangeFail(ctx, phone, false);
+                    Store.setTgcDead(ctx, phone, false);
                     ok++;
                     Store.addLog(ctx, "换票闹钟：" + tag + " 成功，有效期至 "
                             + Store.fmt(Store.refreshExp(ctx) * 1000, "MM-dd HH:mm"));
                 } catch (Auth.NeedLogin e) {
                     fail++;
                     Store.setExchangeFail(ctx, phone, false);
+                    Store.setTgcDead(ctx, phone, true);
                     appendTag(loginTags, tag);
                     Store.addLog(ctx, "换票闹钟：" + tag + " 需要重新登录（" + e.getMessage() + "）");
                 } catch (Exception e) {
@@ -289,8 +298,9 @@ public class TriggerReceiver extends BroadcastReceiver {
             CheckinScheduler.cancelExchangeRetryWatchdog(ctx);
         }
         if (loginTags.length() > 0) {
-            Notify.done(ctx, loginTags + " 登录会话已失效，请重新登录（现有令牌到期前打卡不受影响）。");
+            Notify.done(ctx, loginTags + " 登录会话已失效，请抽空重新登录（现有令牌到期前打卡不受影响）。");
         }
+        warnExpiringTokens(ctx, arr, System.currentTimeMillis());
     }
 
     /** 只补换失败的账号，成功账号不重复换；不等待，轮转起点避免慢账号饿死后面的账号。 */
@@ -349,7 +359,12 @@ public class TriggerReceiver extends BroadcastReceiver {
                 }
                 if (!Store.isLoggedIn(ctx) || Store.tgc(ctx).isEmpty()) {
                     Store.setExchangeFail(ctx, phone, false);
-                    appendTag(loginTags, tag);
+                    if (Store.isLoggedIn(ctx) && !Store.tgcDead(ctx, phone)) {
+                        appendTag(loginTags, tag);
+                    }
+                    if (Store.isLoggedIn(ctx)) {
+                        Store.setTgcDead(ctx, phone, true);
+                    }
                     fail++;
                     Store.addLog(ctx, "换票补换：" + tag + " 需要重新登录，取消补换");
                     continue;
@@ -357,12 +372,16 @@ public class TriggerReceiver extends BroadcastReceiver {
                 try {
                     Auth.silentRenewFast(ctx, deadline);
                     Store.setExchangeFail(ctx, phone, false);
+                    Store.setTgcDead(ctx, phone, false);
                     ok++;
                     Store.addLog(ctx, "换票补换：" + tag + " 成功，有效期至 "
                             + Store.fmt(Store.refreshExp(ctx) * 1000, "MM-dd HH:mm"));
                 } catch (Auth.NeedLogin e) {
                     Store.setExchangeFail(ctx, phone, false);
-                    appendTag(loginTags, tag);
+                    if (!Store.tgcDead(ctx, phone)) {
+                        appendTag(loginTags, tag);
+                    }
+                    Store.setTgcDead(ctx, phone, true);
                     fail++;
                     Store.addLog(ctx, "换票补换：" + tag + " 需要重新登录（" + e.getMessage() + "）");
                 } catch (Exception e) {
@@ -409,7 +428,36 @@ public class TriggerReceiver extends BroadcastReceiver {
                     + "如持续失败请重新登录或检查网络。");
         }
         if (loginTags.length() > 0) {
-            Notify.done(ctx, loginTags + " 登录会话已失效，请重新登录（现有令牌到期前打卡不受影响）。");
+            Notify.done(ctx, loginTags + " 登录会话已失效，请抽空重新登录（现有令牌到期前打卡不受影响）。");
+        }
+        warnExpiringTokens(ctx, all, now);
+    }
+
+    private static void warnExpiringTokens(Context ctx, JSONArray arr, long now) {
+        StringBuilder expTags = new StringBuilder();
+        long minExpMs = Long.MAX_VALUE;
+        for (int i = 0; i < arr.length(); i++) {
+            String phone = arr.optString(i);
+            if (!Store.enabled(ctx, phone) || !Store.isLoggedIn(ctx, phone)) {
+                continue;
+            }
+            long expSec = Store.refreshExp(ctx, phone);
+            if (expSec <= 0) {
+                continue;
+            }
+            long expMs = expSec * 1000L;
+            if (expMs > now && expMs - now <= 24L * 3600 * 1000
+                    && Store.refreshWarnedExp(ctx, phone) != expSec) {
+                Store.setRefreshWarnedExp(ctx, phone, expSec);
+                appendTag(expTags, String.valueOf(i + 1) + "号");
+                if (expMs < minExpMs) {
+                    minExpMs = expMs;
+                }
+            }
+        }
+        if (expTags.length() > 0) {
+            Notify.done(ctx, expTags + " 打卡令牌将在 24 小时内到期（最早至 "
+                    + Store.fmt(minExpMs, "MM-dd HH:mm") + "），请尽快重新短信登录。");
         }
     }
 

@@ -118,6 +118,7 @@ final class Auth {
             Store.setTgcOkAt(c, now);
             Store.setTgcFailAt(c, 0);
             Store.setExchangeFail(c, who, false);
+            Store.setTgcDead(c, who, false);
         }
     }
 
@@ -288,6 +289,7 @@ final class Auth {
                 + "&geolocation="
                 + "&fpVisitorId=" + FP_VISITOR_ID
                 + "&trustAgent="
+                + "&rememberMe=true"
                 + "&submit2=Login2";
         String url = loginPageUrl();
         HttpReply r = postForm(url, body, Session.cookies, true);
@@ -320,7 +322,9 @@ final class Auth {
             exchangeAndSave(c, tgc, 0, phone);
             ensureAccount(c, phone);
             boolean tgcSaved = Store.saveTgc(c, sessionOut.toString());
-            Store.addLog(c, tgcSaved ? "登录会话：已保存（自动换票可用）"
+            Store.addLog(c, tgcSaved
+                    ? (r.tgcPersistent ? "登录会话：已保存（7天持久会话，自动换票可用）"
+                                       : "登录会话：已保存（自动换票可用）")
                     : "登录会话：保存失败（自动换票不可用）");
             long now = System.currentTimeMillis();
             Store.setLastTouch(c, now);
@@ -331,6 +335,8 @@ final class Auth {
             Store.setTgcFailAt(c, 0);
             Store.setTgc7dLogged(c, false);
             Store.setExchangeFail(c, phone, false);
+            Store.setTgcDead(c, phone, false);
+            Store.setRefreshWarnedExp(c, phone, 0);
             try {
                 silentRenew(c, 8);
                 Store.addLog(c, "首次换票：成功");
@@ -468,6 +474,7 @@ final class Auth {
         String body = "";
         String location = "";
         String cookies = "";
+        boolean tgcPersistent = false;
     }
 
     /** 合并 cookie（后者同名覆盖），全程累积，模拟浏览器的 CookieJar */
@@ -652,6 +659,12 @@ final class Auth {
                 for (String sc : e.getValue()) {
                     if (sc == null) {
                         continue;
+                    }
+                    if (sc.contains("TGC=")) {
+                        String low = sc.toLowerCase(java.util.Locale.US);
+                        if (low.contains("max-age=") || low.contains("expires=")) {
+                            rep.tgcPersistent = true;
+                        }
                     }
                     String pair = sc.split(";", 2)[0];
                     if (pair.contains("=")) {

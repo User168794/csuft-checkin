@@ -1,16 +1,17 @@
 # 平安打卡 · csuft-checkin
 
-> 中南林业科技大学学工部「平安打卡」的 Android 自动化客户端（当前代码版本 **v2.20**）—— 支持多账号管理与按序打卡，手机号短信登录一次后由 2 小时统一换票与自动续期长期维持会话；每日定时窗口自动执行 + 结果复核通知。纯 HTTP 实现：运行时无需微信、也不需要服务器；仓库仅提供核心源码与技术文档，**不直接提供预编译 APK**。
+> 中南林业科技大学学工部「平安打卡」的 Android 自动化客户端（当前代码版本 **v2.21**）—— 支持多账号管理与按序打卡，手机号短信登录一次后借助 `rememberMe` 7 天持久会话与 2 小时统一换票延长免重登周期；每日定时窗口自动执行 + 结果复核通知。纯 HTTP 实现：运行时无需微信、也不需要服务器；仓库仅提供核心源码与技术文档，**不直接提供预编译 APK**。
 
 个人自用工具，仅供学习交流。**使用须知与免责声明见文末。**
 
 ## ✨ 功能特性
 
 **登录、多账号与续期**
-- 🔐 手机号短信登录（学校官方 CAS 免密通道），只需一次验证码
+- 🔐 手机号短信登录（学校官方 CAS 免密通道 + `rememberMe=true` 7 天持久会话），只需一次验证码
 - 👥 **多账号管理**（最多 20 个）：支持备注、启用/停用、排序调整（`1..N`）、单号重登与删除
-- ♻️ **2 小时统一换票 + 自动续期**：每 2 小时所有启用账号按序统一换票，`refresh_token` 自动续期，配合每 60 分钟 CAS 会话保活（`touchSession`）
-- 🐕 **补换接力与看门狗**：单账号因服务端随机抖动临时换票失败时，由补换链（20 秒单轮预算 + 轮转游标 + 60 秒看门狗）立即接力直至成功；连续失败超 10 分钟提醒，死会话自动停链并通知重登
+- ♻️ **2 小时统一换票 + 死会话去重**：每 2 小时所有启用账号按序统一换票，将 `refresh_token` 的 7 天有效期持续往后顺延；确认 `TGC` 失效（`tgc_dead`）后仅首次提醒一次并停止无效轮询与刷屏，并在打卡令牌到期前 24 小时给出临期提醒
+- 🐕 **补换接力与看门狗**：单账号因服务端随机抖动临时换票失败时，由补换链（20 秒单轮预算 + 轮转游标 + 60 秒看门狗）立即接力直至成功；连续失败超 10 分钟提醒，死会话自动停链
+- 📊 **有效期可视化**：主页卡片与账号列表直接展示打卡令牌有效期（`MM-dd HH:mm`）与会话失效状态
 - 🔒 **加密存储与备份**：本地 TGC 使用 Android Keystore（`AES/GCM/NoPadding`）加密落盘且关闭系统备份（`allowBackup="false"`）；支持设置密码导出/导入加密账号备份（`PBKDF2` + `AES-GCM`）
 
 **自动打卡**
@@ -37,8 +38,10 @@
 ```
 
 - 这是学校的**官方免密登录通道**，App 内 1:1 复刻 —— 不涉及抓包 / 证书 / 代理
+- **7 天持久化 `TGC`**：短信提交体附加 `rememberMe=true`（服务端返回 `Set-Cookie: TGC=...; Max-Age=604800`），避免无属性短会话 Cookie 在后台闲置或断网时快速过期
 - 换票跳转链存在服务端随机抖动 → 客户端内置**多轮重试与退避**（登录时约 1 分钟内自愈；自动换票专用 `silentRenewFast` 无 `Thread.sleep` 等待）
-- **2 小时统一换票 + 补换接力**：每 2 小时对所有启用账号统一换票；若某账号遇到临时失败，仅将该账号标记为待补换，由补换链按 20 秒单轮预算 + 轮转游标（防慢账号饿死后续账号）+ 0 秒闹钟接力重试，并由 60 秒看门狗在广播被系统中断时兜底；若重出票返回 HTTP 200 或 302 无 ticket 判为死会话，则清标记停链并通知重新登录
+- **2 小时统一换票 + 补换接力**：每 2 小时对所有启用账号统一换票；若某账号遇到临时失败，仅将该账号标记为待补换，由补换链按 20 秒单轮预算 + 轮转游标（防慢账号饿死后续账号）+ 0 秒闹钟接力重试，并由 60 秒看门狗在广播被系统中断时兜底；若重出票返回 HTTP 200 或 302 无 ticket 判为死会话，则置 `tgc_dead=true`、清标记停链、**仅首次通知提醒**，后续主轮与保活自动跳过该账号直至重登
+- **临期兜底提醒**：当某账号有效 `refresh_token` 距到期不足 24 小时时推送一次提醒（按到期时间戳去重）
 - 并发保护：换票写入前通过 `ensureAccount` 二次确认目标账号未被删除或切换，避免写入错位
 - 之后每次打卡前也可按需通过 `refresh_token` 或 `silentRenew` 自动换新令牌
 
@@ -98,6 +101,24 @@ stuTaskId = md5( {"latitude":"…","longitude":"…","locationAccuracy":"…",
 ```
 
 > 三个易错点：① 签名用**相对路径**且**剔除 query**；② token 用原始值（不要 bearer 前缀）；③ 时间戳为**毫秒**。
+
+## 🔬 会话生命周期与续期路线实测（技术总结）
+
+针对“能否靠一次登录突破 7 天有效期限制”，对 `cas.csuft.edu.cn` 与 `simp.csuft.edu.cn` 官方接口做了对照实测（以下结论均已脱敏，不含任何个人凭据）：
+
+| 通道 | 凭据 / 接口 | 实测令牌寿命 | 能否顺延 / 续签 | 局限与安全边界 |
+| --- | --- | --- | --- | --- |
+| **网页 `refresh_token`** | `grant_type=refresh_token` | `access` 1 小时 / `refresh` **固定 7 天** | 每次换发新串，但 **`exp` 一秒不顺延** | 到第 7 天必定失效，单靠它无法跨周 |
+| **CAS 短信 + `rememberMe`**（本 App 默认） | `submitPasswordlessToken` + `rememberMe=true` → `grant_type=cas` | `TGC` **7 天**（`Max-Age=604800`）+ `refresh` 7 天 | 每次 `grant_type=cas` 会**顺延新 `refresh` 的 7 天 `exp`** | 重出票不刷新 `TGC` Cookie，约 7~14 天仍需收一次短信 |
+| **CAS 密码 + `rememberMe`** | 账号密码表单（`currentMenu=1`, `_eventId=submit`, RSA 公钥 `/cas/jwt/publicKey`, `rememberMe=on`） | `TGC` **7 天**（`Max-Age=604800`） | 常用 IP 下可免短信重登刷新 7 天周期 | CAS 配置 `mfaEnabled=false`、`usedIpDetectorEnabled=true`（15 天常用 IP 静默）；换用陌生 IP 可能触发动态短信二次验证，且需本地保存密码 |
+| **微信小程序 `wxapp`** | `GET /api/flySource-base/openApi/getOpenidByJsCode` 取 `openid` → `POST /api/flySource-auth/oauth/token`（`grant_type=wxapp`, `bindState=0`, `Web-Type=wxapp`） | `access_token` **`1,603,999` 秒（约 18.56 天）** / `refresh` 7 天 | 实测仅凭静态 `openid`（不带 `jsCode`）即可再次 `HTTP 200` 签出全新 **18.56 天** `access_token` 与顺延后的 `refresh_token` | **高度敏感**：`openid` 在服务端几乎等价于免密凭据，且首次提取依赖抓包；**严禁写入公开源码或共享给他人** |
+
+补充协议细节（来自公开前端资源与 CAS 配置实测）：
+- 学工网页前端（`/api/flySource-auth/oauth/token`）自身只在令牌使用超过 `3000` 秒后调用 `grant_type=refresh_token`，遇到 `401` 直接清空本地态跳回登录页，**没有**自动重走 CAS 换票的逻辑；
+- CAS 配置 `userLogin.kickoutEnabled = false`，同账号多端登录默认不互踢；
+- 小程序端 `grant_type=wxapp` 请求体字段为：`tenantId=000000&username=&password=&grant_type=wxapp&openid=<个人28位openid>&bindState=0&scope=all`（需带小程序客户端级 `Authorization: Basic <公共凭据>` 与 `Web-Type: wxapp`、`Tenant-Id: 000000`）。
+
+> 本仓库作为**公开开源的零门槛客户端**，默认只保留「CAS 短信 + `rememberMe=true`」主线，不内置个人 `openid`、也不要求用户保存明文密码或安装抓包证书。
 
 ## 🚶 走过的路：我们为什么放弃了「小程序抓包逆向」？
 
@@ -159,11 +180,13 @@ stuTaskId = md5( {"latitude":"…","longitude":"…","locationAccuracy":"…",
 
 ## 🔨 从源码构建
 
-依赖：`bash` + JDK（javac，d8 运行需 java）+ Android SDK（`build-tools 36.1.0`、`platforms/android-36.1`）
+依赖：`bash` + JDK（javac，d8 运行需 java）+ Android SDK（默认尝试 `build-tools 36.1.0` / `android-36.1`，缺失时自动回退到本机最新已安装版本，也可用环境变量指定）
 
 ```bash
 # 机器路径与脚本默认不同时，用环境变量覆盖：
 export ANDROID_SDK="C:/Users/<你的用户名>/AppData/Local/Android/Sdk"
+# export ANDROID_BT_VERSION="34.0.0"
+# export ANDROID_PLATFORM="android-34"
 export JAVA_BIN="/d/JAVA/bin"                 # 含 javac 的目录
 # export CHECKIN_OUT_DIR="/path/to/output"    # 产物输出目录（默认 = 仓库上一级）
 
@@ -178,18 +201,18 @@ bash build.sh
 ```text
 CheckinApp/
 ├── AndroidManifest.xml          # minSdk 24 / targetSdk 36 / allowBackup=false
-├── build.sh                     # 构建流水线（见上）
+├── build.sh                     # 构建流水线（自动适配本机 SDK 版本）
 ├── gen_icons.py                 # 启动图标生成脚本
 ├── res/                         # 布局 / 字符串 / 图标 / 主题
 └── src/com/csuft/checkin/
-    ├── MainActivity.java        # 主界面：状态卡 / 多账号管理 / 备份导入导出 / 开关 / 日志 / 白名单
-    ├── Auth.java                # CAS 短信登录 + 快速/退避换票 + OAuth 续期 + 账号并发校验
+    ├── MainActivity.java        # 主界面：状态卡 / 令牌到期显示 / 多账号管理 / 备份导入导出 / 日志 / 白名单
+    ├── Auth.java                # CAS 短信登录（含 rememberMe=true）+ 快速/退避换票 + OAuth 续期 + 并发校验
     ├── Backup.java              # 多账号加密备份（PBKDF2 + AES/GCM）导入与导出
     ├── CheckinCore.java         # 打卡核心：三接口 + 实时签名 + 两级随机坐标
     ├── CheckinScheduler.java    # 精确闹钟班次调度 + 心跳 + 2h 换票/补换/看门狗
-    ├── TriggerReceiver.java     # 闹钟 / 开机广播接收 + 多账号按序打卡/复核/换票补换循环
+    ├── TriggerReceiver.java     # 闹钟 / 开机广播接收 + 多账号按序打卡/复核 + 死会话去重与 24h 临期提醒
     ├── Notify.java              # 通知
-    ├── Store.java               # 本地多账号状态与运行日志
+    ├── Store.java               # 本地多账号状态、死会话标记与运行日志
     ├── SecureStore.java         # Android Keystore AES/GCM 加密存储 TGC
     └── Secrets.java             # 客户端级公共常量（无个人凭据）
 ```

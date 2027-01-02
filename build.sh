@@ -5,8 +5,15 @@
 set -e
 SDK="${ANDROID_SDK:-C:/Users/$USERNAME/AppData/Local/Android/Sdk}"
 BT_VERSION="${ANDROID_BT_VERSION:-36.1.0}"
+if [ ! -d "$SDK/build-tools/$BT_VERSION" ]; then
+  BT_VERSION="$(ls -1 "$SDK/build-tools" | sort -V | tail -n 1)"
+fi
 BT="$SDK/build-tools/$BT_VERSION"
-PLATFORM="$SDK/platforms/android-36.1/android.jar"
+PLATFORM_VER="${ANDROID_PLATFORM:-android-36.1}"
+if [ ! -f "$SDK/platforms/$PLATFORM_VER/android.jar" ]; then
+  PLATFORM_VER="$(ls -1 "$SDK/platforms" | sort -V | tail -n 1)"
+fi
+PLATFORM="$SDK/platforms/$PLATFORM_VER/android.jar"
 JAVA_BIN="${JAVA_BIN:-/d/JAVA/bin}"
 if [ ! -x "$JAVA_BIN/javac" ]; then
   JAVA_BIN="$(dirname "$(command -v javac)")"   # 回退：使用 PATH 中的 JDK
@@ -70,6 +77,8 @@ if [ ! -f "$PROJ/debug.keystore" ]; then
 fi
 java -jar "$BT/lib/apksigner.jar" sign \
   --ks "$PROJ/debug.keystore" --ks-pass pass:android --key-pass pass:android \
-  --out "$OUT_APK" "$BUILD/aligned.apk"
+  --out "$BUILD/signed.apk" "$BUILD/aligned.apk"
+rm -f "$BUILD/signed.apk.idsig"
+mv -f "$BUILD/signed.apk" "$OUT_APK"
 
 echo "OK: $OUT_APK"

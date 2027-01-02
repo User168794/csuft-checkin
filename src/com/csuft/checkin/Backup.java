@@ -120,6 +120,8 @@ final class Backup {
                 Store.setNote(c, phone, o.optString("note", ""));
                 Store.setEnabled(c, phone, o.optBoolean("enabled", true));
                 Store.setExchangeFail(c, phone, false);
+                Store.setTgcDead(c, phone, false);
+                Store.setRefreshWarnedExp(c, phone, 0);
                 imported++;
             }
             if (!prev.isEmpty() && Store.hasAccount(c, prev)) {
