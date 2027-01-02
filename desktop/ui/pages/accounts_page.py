@@ -108,8 +108,8 @@ class AccountsPage(QWidget):
         v.setSpacing(8)
 
         tip = QLabel(
-            "原理：开启内置抓包后，请在微信电脑端打开「平安中南林」小程序并触发一次登录/主页加载。\n"
-            "工具仅监听学院域名并自动提取你的 28 位微信 openid；捕获成功后立即停止抓包、恢复系统代理并清理临时文件。"
+            "原理：开启内置抓包后，请在微信电脑端打开「中南林学工」小程序并进入一次平安打卡页面。\n"
+            "工具仅监听学校域名并自动提取你的 28 位微信 openid；捕获成功后立即停止抓包、恢复系统代理并清理临时文件。"
         )
         tip.setWordWrap(True)
         tip.setStyleSheet("color: #6E675B; font-size: 13px;")
@@ -361,7 +361,7 @@ class AccountsPage(QWidget):
         r2 = QHBoxLayout()
         self.pwd_pass = QLineEdit()
         self.pwd_pass.setEchoMode(QLineEdit.Password)
-        self.pwd_pass.setPlaceholderText("输入智慧中南林密码（RSA 公钥加密发送）")
+        self.pwd_pass.setPlaceholderText("输入 CAS 融合门户密码（RSA 公钥加密发送）")
         self.pwd_note = QLineEdit()
         self.pwd_note.setMaximumWidth(150)
         self.pwd_note.setPlaceholderText("备注（可选）")

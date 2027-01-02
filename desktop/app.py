@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""The Spider · 平安中南林打卡桌面版入口（含内置 --mitm-worker 抓包分支与单实例保护）。"""
+"""The Spider · 平安打卡桌面版入口（含内置 --mitm-worker 抓包分支与单实例保护）。"""
 import argparse
 import ctypes
 import multiprocessing
@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
     if "--mitm-worker" in argv:
         return _run_mitm_worker(argv)
 
-    parser = argparse.ArgumentParser(description="The Spider · 平安中南林打卡桌面版")
+    parser = argparse.ArgumentParser(description="The Spider · 平安打卡桌面版")
     parser.add_argument("--minimized", action="store_true", help="启动后最小化到系统托盘")
     args, _ = parser.parse_known_args(argv)
 

@@ -54,7 +54,7 @@ class CaptureSession:
             self._proxy.start()
             self._sysproxy.enable()
             self.running = True
-            return True, f"抓包已启动（127.0.0.1:{self.port}），请在微信电脑端打开“平安中南林”小程序"
+            return True, f"抓包已启动（127.0.0.1:{self.port}），请在微信电脑端打开“中南林学工”小程序并进入平安打卡"
         except Exception as exc:
             self.stop(cleanup=False)
             return False, str(exc)

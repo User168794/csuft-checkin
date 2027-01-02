@@ -18,7 +18,7 @@ def load_app_icon() -> QIcon:
 class AppTray(QSystemTrayIcon):
     def __init__(self, parent, on_show, on_checkin, on_recheck, on_quit):
         super().__init__(load_app_icon(), parent)
-        self.setToolTip("The Spider · 平安中南林打卡")
+        self.setToolTip("The Spider · 平安打卡桌面版")
 
         menu = QMenu()
         act_show = QAction("显示主界面", menu)

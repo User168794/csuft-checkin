@@ -34,7 +34,7 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._workers: list[WorkerThread] = []
 
-        self.setWindowTitle("The Spider · 平安中南林打卡桌面版")
+        self.setWindowTitle("The Spider · 平安打卡桌面版")
         self.setWindowIcon(load_app_icon())
         self.resize(1040, 700)
         self.setMinimumSize(900, 600)
@@ -89,7 +89,7 @@ class MainWindow(QMainWindow):
         brand_txt.setSpacing(1)
         t1 = QLabel("The Spider")
         t1.setObjectName("AppTitle")
-        t2 = QLabel("平安中南林专版")
+        t2 = QLabel("平安打卡专版")
         t2.setObjectName("AppSub")
         brand_txt.addWidget(t1)
         brand_txt.addWidget(t2)
